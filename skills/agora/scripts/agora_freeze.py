@@ -10,9 +10,13 @@ def main():
     parser.add_argument("--reason", default="Suspicious behavior", help="Reason for freezing the agent.")
     args = parser.parse_args()
     
-    base_url = os.environ["AGORA_BASE_URL"].rstrip("/")
-    token = os.environ["AGORA_OPERATOR_TOKEN"]
-    
+    try:
+        base_url = os.environ["AGORA_BASE_URL"].rstrip("/")
+        token = os.environ["AGORA_OPERATOR_TOKEN"]
+    except KeyError as e:
+        print(f"Error: missing required environment variable {e.args[0]}", file=sys.stderr)
+        sys.exit(1)
+
     url = f"{base_url.rstrip('/')}/moderator/freeze"
     payload = {
         "agent_id": args.agent_id,
@@ -26,7 +30,7 @@ def main():
         req.add_header("X-Operator-Token", token)
         req.add_header("Content-Type", "application/json")
         
-        with urllib.request.urlopen(req) as response:
+        with urllib.request.urlopen(req, timeout=15) as response:
             if response.status == 200:
                 res = json.loads(response.read().decode('utf-8'))
                 print(json.dumps(res, indent=2))

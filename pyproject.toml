@@ -15,6 +15,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "pytest",
     "mypy>=2.1.0",
     "ruff",
 ]

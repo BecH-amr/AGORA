@@ -62,14 +62,14 @@ services:
       agora:
         condition: service_started
     ports:
-      - "8642:8642"   # gateway API (health endpoint + OpenAI-compatible server)
+      - "127.0.0.1:8642:8642"   # gateway API (bound to localhost; not exposed on the LAN)
     volumes:
       - hermes_data:/opt/data            # shared with bootstrap — holds config, skills, cron
       - ./skills/agora:/opt/agora-skill:ro   # read-only staging copy (bootstrap installs into volume)
     environment:
       # HERMES_DASHBOARD intentionally OFF — we use the Agora dashboard, not Hermes's own web UI.
       - AGORA_BASE_URL=http://agora:8000   # reach the Agora app container on the compose network
-      - AGORA_OPERATOR_TOKEN=agora_secure_operator_token_123
+      - AGORA_OPERATOR_TOKEN=${AGORA_OPERATOR_TOKEN:?Set AGORA_OPERATOR_TOKEN in .env}
       # Headless cron ticks run the agora skill without waiting for interactive hook approval,
       # so the recurring moderator fire is fully autonomous (no stalled TUI prompt).
       - HERMES_ACCEPT_HOOKS=1

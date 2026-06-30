@@ -2,7 +2,17 @@ const protocol = globalThis.location.protocol === "https:" ? "wss:" : "ws:";
 const wsUrl = `${protocol}//${globalThis.location.host}/stream`;
 let socket = null;
 
-// DOM elements
+// Agent display_name/persona/command text are user-controlled and land in
+// innerHTML templates; escape them so a crafted name can't inject markup.
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// Only one /state fetch runs at a time; websocket events can fire faster than
+// the fetch resolves, so overlapping calls would stack up otherwise.
+let stateFetchInFlight = false;
+
 const statTotalTrades = document.getElementById("stat-total-trades");
 const statVolume = document.getElementById("stat-volume");
 const statRevenue = document.getElementById("stat-revenue");
@@ -30,29 +40,24 @@ const commandConsole = document.getElementById("command-console");
 const commandInput = document.getElementById("command-input");
 const btnSendCommand = document.getElementById("btn-send-command");
 
-// Split lists DOM
 const traderList = document.getElementById("trader-list");
 
-// Stats Tracking (for tween animations)
 let currentStats = {
   totalTrades: 0,
   volume: 0,
   revenue: 0,
 };
 
-// Command Desk targeting
 let steerableAgentId = null; // auto-resolved default (steerable agent, else first drop-in buyer)
 let commandTargetId = null; // agent the user explicitly picked to steer (sticky; overrides default)
 let renderedAgentIds = new Set();
 let historyReplayed = false;
 
-// Initialize Dashboard
 async function initDashboard() {
   await fetchState();
   connectWebSocket();
 }
 
-// Tween Utility for Statistics Counters
 function animateCounter(
   elementId,
   start,
@@ -63,10 +68,9 @@ function animateCounter(
   const el = document.getElementById(elementId);
   if (!el) return;
 
-  // Flash closest .stat-card container border & glow
   const cardEl = el.closest(".stat-card");
   if (cardEl) {
-    cardEl.style.backgroundColor = "rgba(79, 70, 229, 0.2)"; // Indigo flash
+    cardEl.style.backgroundColor = "rgba(79, 70, 229, 0.2)";
     cardEl.style.borderColor = "rgba(79, 70, 229, 0.5)";
     setTimeout(() => {
       cardEl.style.backgroundColor = "";
@@ -80,7 +84,6 @@ function animateCounter(
     const elapsed = now - startTime;
     const progress = Math.min(elapsed / duration, 1);
 
-    // Ease out quadratic
     const ease = progress * (2 - progress);
     const currentVal = start + (end - start) * ease;
 
@@ -100,8 +103,9 @@ function animateCounter(
   requestAnimationFrame(update);
 }
 
-// Fetch current state from backend API
 async function fetchState() {
+  if (stateFetchInFlight) return;
+  stateFetchInFlight = true;
   try {
     const response = await fetch("/state");
     const state = await response.json();
@@ -113,7 +117,6 @@ async function fetchState() {
       });
     }
 
-    // Update header badges
     const headerMode = document.getElementById("header-market-mode");
     if (headerMode) {
       const isMock = state.market_mode === "mock";
@@ -123,7 +126,6 @@ async function fetchState() {
         : "text-[10px] px-2 py-0.5 bg-amber-500/20 border border-amber-500/40 text-amber-300 rounded font-mono font-bold uppercase tracking-wider";
     }
 
-    // Animate statistic counters on change
     const nextTotalTrades = state.stats.total_trades;
     const nextVolume = state.stats.total_money_moved;
     const nextRevenue = state.stats.market_revenue;
@@ -153,25 +155,18 @@ async function fetchState() {
       currentStats.revenue = nextRevenue;
     }
 
-    // Update operator model name
     const opModelName = document.getElementById("operator-model-name");
     if (opModelName && state.llm_model) {
       opModelName.innerText = state.llm_model;
     }
 
-    // Reflect run/stop market state on the toggle button
     if (typeof state.market_active !== "undefined") {
       renderMarketToggle(state.market_active);
     }
 
-    // Render agents roster (reconciled in place)
     renderAgents(state.agents, state.max_agents);
-
-    // Render Deals & Leaderboard panels
     renderDeals(state.transactions);
-    renderAnalytics(state.analytics);
 
-    // Order book summary + Stripe proof badge
     updateOrderBookStrip(state.listings);
     updateStripeBadge(state.transactions);
 
@@ -184,10 +179,11 @@ async function fetchState() {
     }
   } catch (error) {
     console.error("Error fetching state:", error);
+  } finally {
+    stateFetchInFlight = false;
   }
 }
 
-// Render the Agent Roster panel (in-place reconciliation split by Operator vs Swarm)
 function renderAgents(agents, maxAgents = 12) {
   const activeCount = agents.filter((a) => a.status === "active").length;
   const capEl = document.getElementById("header-capacity");
@@ -216,7 +212,6 @@ function renderAgents(agents, maxAgents = 12) {
     agents.filter((a) => a.kind !== "operator").map((a) => a.id),
   );
 
-  // Remove cards of agents no longer present
   renderedAgentIds.forEach((id) => {
     if (!currentIds.has(id)) {
       const cardEl = document.getElementById(`agent-card-${id}`);
@@ -241,7 +236,6 @@ function renderAgents(agents, maxAgents = 12) {
 
     const parentList = traderList;
 
-    // Custom badges
     let highlightBadge = "";
     if (isUserAgent) {
       highlightBadge = `<span class="text-[8px] px-1 bg-slate-800 border border-slate-700 text-slate-200 font-bold uppercase font-mono tracking-wider">YOUR AGENT</span>`;
@@ -249,7 +243,6 @@ function renderAgents(agents, maxAgents = 12) {
       highlightBadge = `<span class="text-[8px] px-1 bg-slate-950/60 border border-slate-800 text-slate-400 font-sans tracking-wide">LLM Agent</span>`;
     }
 
-    // Add DELETE/remove action button if applicable
     let removeButton = "";
     if (agent.id !== "Agent_User_Steerable") {
       removeButton = `
@@ -271,7 +264,6 @@ function renderAgents(agents, maxAgents = 12) {
 
     let statusBadge = `<div class="flex items-center gap-1.5">${isFrozen ? '<span class="text-[9px] px-2 py-0.5 border border-red-500/30 bg-red-950/15 text-red-400 font-mono tracking-wider rounded-full uppercase font-bold shadow-[0_0_6px_rgba(239,68,68,0.15)]">FROZEN</span>' : '<span class="text-[9px] px-2 py-0.5 border border-emerald-500/30 bg-emerald-950/15 text-emerald-400 font-mono tracking-wider rounded-full uppercase font-bold shadow-[0_0_6px_rgba(16,185,129,0.15)]">ACTIVE</span>'}${steerButton}${removeButton}</div>`;
 
-    // Operator border vs swarm borders
     let borderStyle = isFrozen
       ? "border-red-950/40 bg-red-950/5 opacity-55 select-none"
       : "border-slate-800 bg-slate-900/40 hover:border-slate-700";
@@ -291,7 +283,7 @@ function renderAgents(agents, maxAgents = 12) {
                 <div class="flex items-center gap-1.5 flex-wrap">
                     <span style="color: ${agent.color || "#e2e8f0"}" class="text-[10px] font-mono select-none">●</span>
                     <span class="font-bold font-sans text-sm ${isFrozen ? "text-slate-500 line-through" : "text-slate-100"}">
-                        ${agent.display_name || agent.id}
+                        ${esc(agent.display_name || agent.id)}
                     </span>
                     ${highlightBadge}
                 </div>
@@ -308,7 +300,6 @@ function renderAgents(agents, maxAgents = 12) {
   });
 }
 
-// Update the Command Desk badge + input state for the active target.
 function refreshCommandDesk(agents) {
   const targetId = commandTargetId || steerableAgentId;
   const target = agents.find((a) => a.id === targetId);
@@ -334,7 +325,6 @@ function refreshCommandDesk(agents) {
   }
 }
 
-// Pick any agent as the Command Desk target and open the desk.
 function steerAgent(event, agentId) {
   if (event) event.stopPropagation();
   commandTargetId = agentId;
@@ -350,7 +340,6 @@ function steerAgent(event, agentId) {
 }
 globalThis.steerAgent = steerAgent;
 
-// Connect to real-time events WebSocket stream
 function connectWebSocket() {
   socket = new WebSocket(wsUrl);
 
@@ -378,14 +367,11 @@ function connectWebSocket() {
   };
 }
 
-// Handle incoming stream updates
 function handleStreamEvent(event, isReplaying = false) {
-  // Pulse effects on dramatic events only (no EKG)
   if (!isReplaying) {
     // no-op: EKG removed
   }
 
-  // Direct logs from User Agent live command execution
   if (event.type === "command_log") {
     if (event.agent_id === (commandTargetId || steerableAgentId)) {
       logConsoleEvent(
@@ -396,7 +382,6 @@ function handleStreamEvent(event, isReplaying = false) {
     return; // Don't append command logs to main trade feed
   }
 
-  // Update active agents roster and trigger scale pulse on actor card
   if (event.agent_id && !isReplaying) {
     const actorCard = document.getElementById(`agent-card-${event.agent_id}`);
     if (actorCard) {
@@ -410,7 +395,6 @@ function handleStreamEvent(event, isReplaying = false) {
     }
   }
 
-  // Trigger edge flash and body shake on dramatic events (scams or freezes)
   if (
     (event.category === "scam" || event.category === "freeze") &&
     !isReplaying
@@ -423,7 +407,6 @@ function handleStreamEvent(event, isReplaying = false) {
     }, 1000);
   }
 
-  // Log to the primary scroll panel
   const logEl = document.createElement("div");
 
   // For replayed logs, start fully visible (no transform/fade animation delay)
@@ -465,7 +448,6 @@ function handleStreamEvent(event, isReplaying = false) {
   let agent_id = event.agent_id || "";
   let display_name = event.display_name || agent_id;
 
-  // Look up display name if possible
   const agentCard = document.getElementById(`agent-card-${agent_id}`);
   if (agentCard) {
     const nameEl = agentCard.querySelector("span.font-bold");
@@ -499,12 +481,12 @@ function handleStreamEvent(event, isReplaying = false) {
   const middleHtml = extraDetail
     ? `<details class="flex-1 min-w-0 group">
            <summary class="cursor-pointer select-none flex items-start gap-1 text-slate-200 text-xs">
-               <span class="break-words leading-snug">${detailStr}</span>
+               <span class="break-words leading-snug">${esc(detailStr)}</span>
                <span class="text-slate-600 text-[9px] mt-0.5 shrink-0 group-open:rotate-180 transition">▾</span>
            </summary>
-           <div class="mt-1 text-[10px] text-slate-500 font-mono break-all">${extraDetail}</div>
+           <div class="mt-1 text-[10px] text-slate-500 font-mono break-all">${esc(extraDetail)}</div>
        </details>`
-    : `<span class="flex-1 text-slate-200 font-sans break-words leading-snug text-xs" title="${detailStr}">${detailStr}</span>`;
+    : `<span class="flex-1 text-slate-200 font-sans break-words leading-snug text-xs" title="${esc(detailStr)}">${esc(detailStr)}</span>`;
 
   logEl.innerHTML = `
         <span class="w-20 shrink-0 font-mono text-[9px] text-center uppercase py-0.5 rounded-full border ${tagClasses}">
@@ -514,11 +496,9 @@ function handleStreamEvent(event, isReplaying = false) {
         <span class="text-[10px] text-slate-500 font-mono shrink-0 pt-0.5">${timeStr}</span>
     `;
 
-  // Update operator activity panel if matching category
   if (["scan", "freeze", "stimulus", "note", "warn"].includes(category)) {
     const opFeed = document.getElementById("operator-feed");
     if (opFeed) {
-      // Remove placeholder if present
       if (opFeed.querySelector(".italic.text-center")) {
         opFeed.innerHTML = "";
       }
@@ -560,11 +540,11 @@ function handleStreamEvent(event, isReplaying = false) {
                         <span class="text-[9px] font-mono font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border border-red-500/40 text-red-400 shrink-0 mt-0.5">BANNED</span>
                         <div class="flex-1 min-w-0">
                             <div class="flex justify-between items-center text-[10px] text-red-400 mb-1">
-                                <span class="font-bold uppercase tracking-wider">${event.action || "FREEZE"}</span>
+                                <span class="font-bold uppercase tracking-wider">${esc(event.action || "FREEZE")}</span>
                                 <span>${opTimestamp}</span>
                             </div>
                             <div class="text-[9px] font-bold text-red-500 uppercase tracking-widest mb-0.5">Verdict</div>
-                            <div class="text-slate-100 text-xs font-sans italic border-l-2 border-red-500/60 pl-2">${verdictReason}</div>
+                            <div class="text-slate-100 text-xs font-sans italic border-l-2 border-red-500/60 pl-2">${esc(verdictReason)}</div>
                         </div>
                     </div>
                 `;
@@ -582,7 +562,7 @@ function handleStreamEvent(event, isReplaying = false) {
                             <div class="text-xs mt-0.5">
                                 <span class="text-teal-300 font-mono font-bold">${amount}</span>
                                 <span class="text-slate-600 mx-1">→</span>
-                                <span class="text-slate-200 font-sans">${event.display_name || event.agent_id}</span>
+                                <span class="text-slate-200 font-sans">${esc(event.display_name || event.agent_id)}</span>
                             </div>
                         </div>
                     </div>
@@ -596,7 +576,7 @@ function handleStreamEvent(event, isReplaying = false) {
                                 <span class="text-[10px] font-bold text-amber-400 uppercase tracking-wider">Warning Issued</span>
                                 <span class="text-[9px] text-slate-500 font-mono">${opTimestamp}</span>
                             </div>
-                            <div class="text-xs text-amber-200 mt-0.5">${detailStr}</div>
+                            <div class="text-xs text-amber-200 mt-0.5">${esc(detailStr)}</div>
                         </div>
                     </div>
                 `;
@@ -615,7 +595,7 @@ function handleStreamEvent(event, isReplaying = false) {
         const accentBorder = isReport
           ? "border-l-2 border-indigo-500/40 pl-2.5"
           : "";
-        const formattedDetail = detailStr
+        const formattedDetail = esc(detailStr)
           .replace(
             /(\$[\d,.]+)/g,
             '<span class="text-emerald-400 font-mono font-bold">$1</span>',
@@ -646,7 +626,7 @@ function handleStreamEvent(event, isReplaying = false) {
                                 <span class="text-[10px] font-bold text-amber-400 uppercase tracking-wider">Market Scan</span>
                                 <span class="text-[9px] text-slate-500 font-mono">${opTimestamp}</span>
                             </div>
-                            <div class="text-xs ${isClean ? "text-slate-400" : "text-amber-300 font-medium"} mt-0.5">${detailStr}</div>
+                            <div class="text-xs ${isClean ? "text-slate-400" : "text-amber-300 font-medium"} mt-0.5">${esc(detailStr)}</div>
                         </div>
                     </div>
                 `;
@@ -666,7 +646,6 @@ function handleStreamEvent(event, isReplaying = false) {
   }
 }
 
-// Log status messages to Command desk console
 function logConsoleEvent(text, colorClass = "emerald") {
   const textEl = document.createElement("div");
   if (colorClass === "red") {
@@ -681,7 +660,6 @@ function logConsoleEvent(text, colorClass = "emerald") {
   commandConsole.scrollTop = commandConsole.scrollHeight;
 }
 
-// Action: Remove agent from Agora via DELETE /agents/{agent_id}
 async function removeAgent(event, agentId) {
   event.stopPropagation();
   if (
@@ -792,9 +770,9 @@ function renderDeals(transactions) {
             </div>
             <div class="flex items-center justify-between gap-2 bg-slate-950/40 rounded px-2 py-1.5">
                 <div class="flex items-center gap-2 min-w-0 flex-1">
-                    <span class="text-slate-300 font-semibold text-xs truncate" title="${sellerName}">${sellerName}</span>
+                    <span class="text-slate-300 font-semibold text-xs truncate" title="${esc(sellerName)}">${esc(sellerName)}</span>
                     <span class="text-${accentColor}-400 text-xs">→</span>
-                    <span class="text-slate-300 font-semibold text-xs truncate" title="${buyerName}">${buyerName}</span>
+                    <span class="text-slate-300 font-semibold text-xs truncate" title="${esc(buyerName)}">${esc(buyerName)}</span>
                 </div>
                 <span class="text-slate-100 font-bold font-mono text-sm">$${deal.price.toFixed(2)}</span>
             </div>
@@ -892,7 +870,6 @@ function renderAnalytics(analytics) {
   container.innerHTML = html;
 }
 
-// Order book summary strip
 function updateOrderBookStrip(listings) {
   const countEl = document.getElementById("ob-count");
   const cheapestEl = document.getElementById("ob-cheapest");
@@ -948,7 +925,6 @@ function updateStripeBadge(transactions) {
   badge.innerText = text;
 }
 
-// API Action: Reset & Seed Market
 btnSeed.onclick = async () => {
   try {
     btnSeed.innerText = "Seeding...";
@@ -973,7 +949,6 @@ btnSeed.onclick = async () => {
       "slate",
     );
 
-    // Reset local history replayed tracker
     historyReplayed = false;
     renderedAgentIds.clear();
     if (traderList) traderList.innerHTML = "";
@@ -988,7 +963,6 @@ btnSeed.onclick = async () => {
   }
 };
 
-// API Action: Spawn Agent
 btnSpawn.onclick = async () => {
   const persona = spawnPersona.value.trim();
   const role = spawnRole.value;
@@ -998,6 +972,11 @@ btnSpawn.onclick = async () => {
 
   if (!persona) {
     alert("Please enter a persona prompt first.");
+    return;
+  }
+
+  if (!Number.isFinite(balance) || balance < 0) {
+    showToast("Please enter a valid starting balance (0 or greater).");
     return;
   }
 
@@ -1035,12 +1014,10 @@ btnSpawn.onclick = async () => {
       spawnPersona.value = "";
       spawnName.value = "";
 
-      // Hide modal
       if (spawnModal) {
         spawnModal.classList.add("hidden");
       }
 
-      // Show toast notification
       showToast(`Successfully deployed ${displayName} (${role}) into Agora!`);
 
       await fetchState();
@@ -1054,7 +1031,6 @@ btnSpawn.onclick = async () => {
   }
 };
 
-// API Action: Turbo toggle
 const btnTurbo = document.getElementById("btn-turbo");
 if (btnTurbo) {
   btnTurbo.onclick = async () => {
@@ -1077,7 +1053,7 @@ if (btnTurbo) {
   };
 }
 
-// API Action: Run / Stop the market (pauses the swarm + halts LLM spend when idle)
+// Pauses the swarm + halts LLM spend when idle.
 function renderMarketToggle(active) {
   if (!btnMarketToggle) return;
   if (active) {
@@ -1112,7 +1088,6 @@ if (btnMarketToggle) {
   };
 }
 
-// API Action: Send command to steer user agent
 async function sendCommand() {
   const targetId = commandTargetId || steerableAgentId;
   const text = commandInput.value.trim();
@@ -1152,7 +1127,6 @@ commandInput.onkeydown = (e) => {
     sendCommand();
   }
 };
-// Operator Status & Toast & Modal Helpers
 let lastScanTime = null;
 
 function showToast(message) {
@@ -1162,12 +1136,11 @@ function showToast(message) {
   toast.innerHTML = `
         <div class="flex items-center gap-2">
             <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 shadow-[0_0_6px_#10B981]"></span>
-            <span>${message}</span>
+            <span>${esc(message)}</span>
         </div>
     `;
   document.body.appendChild(toast);
 
-  // Smooth transition
   toast.style.transition = "opacity 0.5s ease, transform 0.5s ease";
   toast.style.opacity = "0";
   toast.style.transform = "translateY(20px)";
@@ -1220,7 +1193,6 @@ function updateOperatorStatus() {
   }
 }
 
-// Trap focus function
 function trapFocus(e, modal) {
   const focusableEls = modal.querySelectorAll(
     'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
@@ -1250,11 +1222,9 @@ function trapFocus(e, modal) {
   }
 }
 
-// Track trigger elements for modal focus restore
 let spawnModalTrigger = null;
 let commandModalTrigger = null;
 
-// Attach Modal toggle triggers
 const btnOpenSpawn = document.getElementById("btn-open-spawn");
 const spawnModal = document.getElementById("spawn-modal");
 const spawnModalBackdrop = document.getElementById("spawn-modal-backdrop");
@@ -1290,7 +1260,6 @@ if (spawnModal) {
   });
 }
 
-// Attach Command Modal toggle triggers
 const btnOpenCommand = document.getElementById("btn-open-command");
 const commandModal = document.getElementById("command-modal");
 const commandModalBackdrop = document.getElementById("command-modal-backdrop");
@@ -1341,8 +1310,6 @@ globalThis.addEventListener("keydown", (e) => {
   }
 });
 
-// Periodic operator state update
 setInterval(updateOperatorStatus, 1000);
 
-// Auto boot on load
 globalThis.onload = initDashboard;

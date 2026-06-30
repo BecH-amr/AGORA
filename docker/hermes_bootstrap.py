@@ -1,10 +1,10 @@
 """
 Hermes bootstrap — seeds the /opt/data volume so `docker compose up -d` needs
-ZERO interactive steps: no setup wizard, no TUI, no manual /cron add.
+zero interactive steps.
 
-Run as root in a one-shot container; chowns everything to uid 10000 for the gateway.
-Invoked explicitly via:  /opt/hermes/.venv/bin/python /bootstrap.py
-(Python source is CRLF-safe when the interpreter is called directly.)
+Invoked explicitly via the interpreter (e.g. /opt/hermes/.venv/bin/python
+/bootstrap.py) rather than through s6-overlay/entrypoint, so CRLF line endings
+in the source do not break the shebang.
 """
 import json
 import os
@@ -41,28 +41,55 @@ def chown_tree(path, uid, gid):
                 pass
 
 
+def write_env(env_path, api_key):
+    """Write the model key to .env as mode 0600, owned by the gateway uid/gid."""
+    with open(env_path, "w") as f:
+        f.write(f"NVIDIA_API_KEY={api_key}\n")
+    os.chmod(env_path, 0o600)
+    try:
+        os.chown(env_path, GATEWAY_UID, GATEWAY_GID)
+    except (PermissionError, OSError):
+        pass
+
+
 def main():
+    api_key = os.environ.get("LLM_API_KEY", "").strip()
+    env_path = os.path.join(DATA, ".env")
+
     if os.path.exists(MARKER):
-        print("[bootstrap] Volume already configured (.agora_bootstrapped present) — skipping.")
+        # Reconcile a key supplied after the first bootstrap: if the .env never
+        # got written (key absent at seed time) but one is present now, write it
+        # so a key-then-restart isn't permanently skipped by the marker.
+        if api_key and not os.path.exists(env_path):
+            write_env(env_path, api_key)
+            print("[bootstrap] Marker present but .env missing — wrote model key to .env (mode 0600).")
+        else:
+            print("[bootstrap] Volume already configured (.agora_bootstrapped present) — skipping.")
         return
 
     print("[bootstrap] First-time Agora operator setup — seeding volume...")
+
+    # Bootstrapping without the skill must never report success: the seeded cron
+    # job depends on it, so fail loudly before writing the completion marker.
+    if not os.path.isdir(SKILL_SRC):
+        raise SystemExit(
+            f"[bootstrap] FATAL: agora skill source {SKILL_SRC} not found — "
+            "is the /opt/agora-skill mount present? Aborting before marker write."
+        )
+
     for d in ("cron", "skills", "logs", "memories", "sessions"):
         os.makedirs(os.path.join(DATA, d), exist_ok=True)
 
-    api_key = os.environ.get("LLM_API_KEY", "").strip()
-
-    # ── 1. config.yaml — model + safe defaults (everything else uses built-in defaults) ──
     config_path = os.path.join(DATA, "config.yaml")
     if not os.path.exists(config_path):
-        key_line = f'  api_key: "{api_key}"\n' if api_key else ""
+        # The API key is intentionally kept out of config.yaml (world-readable) and
+        # lives only in the 0600 .env below.
         config_yaml = (
             "_config_version: 10\n"
             "model:\n"
             "  provider: custom\n"
             f"  model: {MODEL_ID}\n"
             f"  base_url: {BASE_URL}\n"
-            f"{key_line}"
             "terminal:\n"
             "  backend: local\n"
             "tool_loop_guardrails:\n"
@@ -70,32 +97,26 @@ def main():
             "  hard_stop_after:\n"
             "    exact_failure: 5\n"
             "    idempotent_no_progress: 5\n"
-            f"fallback_model:\n"
-            f"  provider: custom\n"
+            "fallback_model:\n"
+            "  provider: custom\n"
             f"  model: {FALLBACK_MODEL}\n"
             f"  base_url: {BASE_URL}\n"
-            f"{key_line.replace('  ', '  ', 1) if key_line else ''}"
         )
         with open(config_path, "w") as f:
             f.write(config_yaml)
         print(f"[bootstrap] Seeded config.yaml -> {MODEL_ID}")
 
-    # ── 2. .env — also stash the key here (.env wins for API keys if both set) ──
-    env_path = os.path.join(DATA, ".env")
+    # .env holds the model key (.env wins for API keys if both set).
     if api_key:
-        with open(env_path, "w") as f:
-            f.write(f"NVIDIA_API_KEY={api_key}\n")
-        os.chmod(env_path, 0o600)
+        write_env(env_path, api_key)
         print("[bootstrap] Wrote model key to .env (mode 0600)")
     else:
         print("[bootstrap] WARNING: LLM_API_KEY not set — operator will have no model credentials!")
 
-    # ── 3. Install the agora-moderator skill into the volume ──
-    if not os.path.isdir(SKILL_DST) and os.path.isdir(SKILL_SRC):
+    if not os.path.isdir(SKILL_DST):
         shutil.copytree(SKILL_SRC, SKILL_DST)
         print("[bootstrap] Installed agora-moderator skill -> /opt/data/skills/agora/")
 
-    # ── 4. Seed the recurring cron job (every minute) ──
     cron_path = os.path.join(DATA, "cron", "jobs.json")
     if not os.path.exists(cron_path):
         now = datetime.now(timezone.utc)
@@ -123,11 +144,9 @@ def main():
             json.dump([job], f, indent=2)
         print("[bootstrap] Seeded cron job 'agora-mod' (every minute, deliver=local)")
 
-    # ── 5. Fix ownership for the gateway (uid/gid 10000) ──
     chown_tree(DATA, GATEWAY_UID, GATEWAY_GID)
     print("[bootstrap] Set ownership -> uid 10000")
 
-    # ── 6. Mark done (idempotent on re-run) ──
     with open(MARKER, "w") as f:
         f.write("bootstrapped\n")
     try:

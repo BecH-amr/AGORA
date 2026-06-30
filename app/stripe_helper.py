@@ -28,7 +28,6 @@ async def process_stripe_charge(trade_id: int, buyer_id: str, seller_id: str, am
     Attempts Stripe MPP or standard PaymentIntent. Runs asynchronously to prevent blocking.
     """
     if not STRIPE_SECRET_KEY:
-        # Simulate API latency
         await asyncio.sleep(0.5)
         mock_id = f"pi_mock_{hash(str(trade_id) + buyer_id + seller_id) % 10000000:08d}"
         logger.info(f"Mock Payment success for trade #{trade_id}: Charge of ${amount:.2f} processed. ID: {mock_id}")
@@ -38,7 +37,6 @@ async def process_stripe_charge(trade_id: int, buyer_id: str, seller_id: str, am
         # Run synchronous stripe SDK calls in an async thread pool
         loop = asyncio.get_running_loop()
 
-        # We will attempt standard PaymentIntent as a safe default for Stripe Test Mode
         amount_cents = _amount_to_cents(amount)
 
         payment_intent = await loop.run_in_executor(
@@ -76,7 +74,6 @@ async def process_stripe_refund(trade_id: int, stripe_payment_id: str, amount: f
 
         amount_cents = _amount_to_cents(amount)
 
-        # Call Stripe Refund API
         refund = await loop.run_in_executor(
             None,
             lambda: stripe.Refund.create(

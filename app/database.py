@@ -122,7 +122,6 @@ def init_db():
                 raise
 
 
-# Agent operations
 def create_agent(
     agent_id, persona, role, wallet_balance, reputation=1.0, status="active", display_name=None, kind="sim", color=None
 ):
@@ -182,6 +181,17 @@ def update_agent_status(agent_id, status):
                     (status, agent_id))
 
 
+def freeze_agent(agent_id):
+    """Freeze an agent and close its open listings in one transaction, so a
+    frozen seller's listings can't still be bought after the freeze lands."""
+    with cursor(commit=True) as cur:
+        cur.execute("UPDATE agents SET status = 'frozen' WHERE id = ?", (agent_id,))
+        cur.execute(
+            "UPDATE listings SET status = 'closed' WHERE seller_id = ? AND status = 'open'",
+            (agent_id,),
+        )
+
+
 def update_agent_reputation(agent_id, amount_change):
     with cursor(commit=True) as cur:
         cur.execute(
@@ -234,8 +244,9 @@ def delete_agent_cascade(agent_id):
         cur.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
 
 
-# Listing operations
 def create_listing(seller_id, price, committed_hash):
+    if price <= 0:
+        raise ValueError("Listing price must be positive")
     with cursor(commit=True) as cur:
         cur.execute(
             """
@@ -267,7 +278,6 @@ def update_listing_status(listing_id, status):
                     (status, listing_id))
 
 
-# Trade operations
 def create_trade(listing_id, buyer_id, seller_id, price):
     with cursor(commit=True) as cur:
         cur.execute(
@@ -334,10 +344,12 @@ def update_trade_delivered_token(trade_id, token):
     with cursor(commit=True) as cur:
         cur.execute(
             """
-        UPDATE trades SET delivered_token = ?, status = 'delivered' WHERE id = ?
+        UPDATE trades SET delivered_token = ?, status = 'delivered' WHERE id = ? AND status = 'bought'
         """,
             (token, trade_id),
         )
+        if cur.rowcount == 0:
+            raise ValueError(f"Trade #{trade_id} is not in 'bought' state")
 
 
 def update_trade_status(trade_id, status):
@@ -380,7 +392,6 @@ def execute_verify_transaction(trade_id: int, buyer_id: str, fee_rate: float) ->
     """
     import hashlib
     with cursor(commit=True) as cur:
-        # 1. Fetch trade
         cur.execute("SELECT * FROM trades WHERE id = ?", (trade_id,))
         trade_row = cur.fetchone()
         if not trade_row:
@@ -393,7 +404,6 @@ def execute_verify_transaction(trade_id: int, buyer_id: str, fee_rate: float) ->
         if trade["status"] != "delivered":
             raise ValueError(f"Trade #{trade_id} has not been delivered yet")
 
-        # 2. Fetch buyer
         cur.execute("SELECT * FROM agents WHERE id = ?", (buyer_id,))
         buyer_row = cur.fetchone()
         if not buyer_row:
@@ -403,7 +413,6 @@ def execute_verify_transaction(trade_id: int, buyer_id: str, fee_rate: float) ->
         if buyer["status"] == "frozen":
             raise PermissionError(f"Buyer {buyer_id} is frozen")
 
-        # 3. Fetch listing
         cur.execute("SELECT * FROM listings WHERE id = ?",
                     (trade["listing_id"],))
         listing_row = cur.fetchone()
@@ -417,7 +426,6 @@ def execute_verify_transaction(trade_id: int, buyer_id: str, fee_rate: float) ->
         delivered_token = trade["delivered_token"]
         committed_hash = listing["committed_hash"]
 
-        # Compute hash of delivered token
         computed_hash = hashlib.sha256(
             delivered_token.encode("utf-8")).hexdigest()
         is_match = (computed_hash == committed_hash)
@@ -431,13 +439,10 @@ def execute_verify_transaction(trade_id: int, buyer_id: str, fee_rate: float) ->
             raise ValueError(
                 f"Trade #{trade_id} status was modified by another request")
 
-        # 5. Apply the rest of the changes
         if is_match:
-            # Settle
             market_fee = price * fee_rate
             seller_payout = price - market_fee
 
-            # Pay seller
             cur.execute(
                 "SELECT wallet_balance, reputation, memory FROM agents WHERE id = ?", (seller_id,))
             seller_row = cur.fetchone()
@@ -445,15 +450,12 @@ def execute_verify_transaction(trade_id: int, buyer_id: str, fee_rate: float) ->
                 raise ValueError(f"Seller {seller_id} not found")
             seller = dict(seller_row)
 
-            new_balance = seller["wallet_balance"] + seller_payout
-            new_reputation = min(1.0, max(0.0, seller["reputation"] + 0.05))
-
             cur.execute(
-                "UPDATE agents SET wallet_balance = ?, reputation = ? WHERE id = ?",
-                (new_balance, new_reputation, seller_id)
+                "UPDATE agents SET wallet_balance = wallet_balance + ?, "
+                "reputation = MAX(0.0, MIN(1.0, reputation + ?)) WHERE id = ?",
+                (seller_payout, 0.05, seller_id)
             )
 
-            # Add ledger settle entry
             cur.execute(
                 """
                 INSERT INTO ledger (trade_id, amount, fee, type)
@@ -462,7 +464,6 @@ def execute_verify_transaction(trade_id: int, buyer_id: str, fee_rate: float) ->
                 (trade_id, seller_payout, market_fee)
             )
 
-            # Add memories
             buyer_memories = json.loads(buyer["memory"])
             buyer_memories.append(
                 f"Trade #{trade_id} verified successfully. Token matched!")
@@ -479,13 +480,9 @@ def execute_verify_transaction(trade_id: int, buyer_id: str, fee_rate: float) ->
             cur.execute("UPDATE agents SET memory = ? WHERE id = ?",
                         (json.dumps(seller_memories), seller_id))
         else:
-            # Mismatch / Refund
-            # Refund buyer
-            new_buyer_balance = buyer["wallet_balance"] + price
-            cur.execute("UPDATE agents SET wallet_balance = ? WHERE id = ?",
-                        (new_buyer_balance, buyer_id))
+            cur.execute("UPDATE agents SET wallet_balance = wallet_balance + ? WHERE id = ?",
+                        (price, buyer_id))
 
-            # Penalize seller reputation
             cur.execute(
                 "SELECT reputation, memory FROM agents WHERE id = ?", (seller_id,))
             seller_row = cur.fetchone()
@@ -493,11 +490,9 @@ def execute_verify_transaction(trade_id: int, buyer_id: str, fee_rate: float) ->
                 raise ValueError(f"Seller {seller_id} not found")
             seller = dict(seller_row)
 
-            new_reputation = min(1.0, max(0.0, seller["reputation"] - 0.40))
-            cur.execute("UPDATE agents SET reputation = ? WHERE id = ?",
-                        (new_reputation, seller_id))
+            cur.execute("UPDATE agents SET reputation = MAX(0.0, MIN(1.0, reputation - ?)) WHERE id = ?",
+                        (0.40, seller_id))
 
-            # Add ledger refund entry
             cur.execute(
                 """
                 INSERT INTO ledger (trade_id, amount, fee, type)
@@ -506,7 +501,6 @@ def execute_verify_transaction(trade_id: int, buyer_id: str, fee_rate: float) ->
                 (trade_id, price, 0.0)
             )
 
-            # Add memories
             buyer_memories = json.loads(buyer["memory"])
             buyer_memories.append(
                 f"Trade #{trade_id} VERIFICATION FAILED! Scam detected. Refunded ${price:.2f}.")
@@ -526,7 +520,6 @@ def execute_verify_transaction(trade_id: int, buyer_id: str, fee_rate: float) ->
         return is_match
 
 
-# Ledger operations
 def add_ledger_entry(trade_id, amount, fee, transaction_type, stripe_payment_id=None):
     with cursor(commit=True) as cur:
         cur.execute(

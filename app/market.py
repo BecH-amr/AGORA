@@ -8,6 +8,7 @@ from .database import (
     atomic_buy,
     create_listing,
     create_trade,
+    freeze_agent,
     get_agent,
     get_listing,
     get_trade,
@@ -21,7 +22,6 @@ from .database import (
     execute_verify_transaction,
 )
 
-# Logger configuration
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("market_engine")
 
@@ -45,7 +45,6 @@ def execute_list(seller_id: str, price: float, token: str) -> int:
 
     committed_hash = compute_sha256(token)
 
-    # Save listing
     listing_id = create_listing(seller_id, price, committed_hash)
 
     # Save the preimage for honest sellers to recall what they listed
@@ -89,7 +88,6 @@ def execute_deliver(seller_id: str, trade_id: int, token: str) -> None:
     if trade["status"] != "bought":
         raise ValueError(f"Trade #{trade_id} is not in bought state")
 
-    # Update trade with delivered token
     update_trade_delivered_token(trade_id, token)
 
     add_agent_memory(seller_id, f"Delivered token for trade #{trade_id} to buyer {trade['buyer_id']}.")
@@ -174,7 +172,7 @@ def execute_freeze(moderator_id: str, target_id: str) -> None:
     if not agent:
         raise ValueError(f"Agent {target_id} not found")
 
-    update_agent_status(target_id, "frozen")
+    freeze_agent(target_id)
     add_agent_memory(target_id, "FROZEN by Moderator.")
     logger.warning(f"Governance: Agent {target_id} has been FROZEN by Moderator {moderator_id}")
 

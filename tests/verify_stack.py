@@ -73,7 +73,14 @@ def test_llm() -> bool:
         return False
 
     data = r.json()
-    msg = data["choices"][0]["message"]
+    choices = data.get("choices")
+    if not choices:
+        bad("HTTP 200 but response envelope has no 'choices'.")
+        return False
+    msg = choices[0].get("message")
+    if not msg:
+        bad("HTTP 200 but first choice has no 'message'.")
+        return False
     content = (msg.get("content") or "").strip()
     reasoning = (msg.get("reasoning_content") or "").strip()
     usage = data.get("usage", {})

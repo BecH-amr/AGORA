@@ -3,17 +3,25 @@ import urllib.request
 import json
 import sys
 
+def require_env(name):
+    try:
+        return os.environ[name]
+    except KeyError:
+        print(f"Error: missing required environment variable {name}", file=sys.stderr)
+        sys.exit(1)
+
+
 def main():
-    base_url = os.environ["AGORA_BASE_URL"].rstrip("/")
-    token = os.environ["AGORA_OPERATOR_TOKEN"]
-    
+    base_url = require_env("AGORA_BASE_URL").rstrip("/")
+    token = require_env("AGORA_OPERATOR_TOKEN")
+
     url = f"{base_url.rstrip('/')}/moderator/state"
-    
+
     try:
         req = urllib.request.Request(url)
         req.add_header("X-Operator-Token", token)
-        
-        with urllib.request.urlopen(req) as response:
+
+        with urllib.request.urlopen(req, timeout=15) as response:
             if response.status == 200:
                 data = json.loads(response.read().decode('utf-8'))
                 print(json.dumps(data, indent=2))

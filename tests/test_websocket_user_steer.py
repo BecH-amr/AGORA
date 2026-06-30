@@ -3,75 +3,91 @@ import httpx
 import websockets
 import json
 
+WS_URL = "ws://127.0.0.1:8000/stream"
+SEED_URL = "http://127.0.0.1:8000/seed"
+CMD_URL = "http://127.0.0.1:8000/agents/command"
+STATE_URL = "http://127.0.0.1:8000/state"
+STEERED_AGENT = "Agent_User_Steerable"
+
+# Overall deadline for the whole steering flow so a quiet/broken market
+# cannot hang the test forever.
+OVERALL_DEADLINE_S = 15.0
+LISTING_WAIT_S = 8.0
+DOWNSTREAM_WAIT_S = 10.0
+
+
 async def test_steerable_agent():
-    ws_url = "ws://127.0.0.1:8000/stream"
-    seed_url = "http://127.0.0.1:8000/seed"
-    cmd_url = "http://127.0.0.1:8000/agents/command"
-    
-    print("Connecting to Agora WebSocket stream...")
-    try:
-        async with websockets.connect(ws_url) as websocket:
-            print("WebSocket connected!")
-            
-            print("Sending POST /seed to reset and start simulation...")
-            async with httpx.AsyncClient() as client:
-                res = await client.post(seed_url)
-                print(f"Seed Response: {res.status_code}")
-                
-                # Start steering integration test immediately
-                
-            print("\nWaiting for an open listing to appear in the market...")
-            
-            # Wait for listing to appear
-            listing_id = None
-            async for msg in websocket:
-                data = json.loads(msg)
-                if data["type"] == "action" and data["action"].startswith("LIST"):
-                    # Extract listing ID by calling /state
-                    async with httpx.AsyncClient() as client:
-                        state_res = await client.get("http://127.0.0.1:8000/state")
-                        listings = state_res.json()["listings"]
-                        if listings:
-                            listing_id = listings[0]["id"]
-                            print(f"Found active listing: #{listing_id} @ ${listings[0]['price']:.2f}")
-                            break
-                            
-            if not listing_id:
-                print("No listing found. Aborting test.")
-                return
-                
-            # Send steering command
-            user_instruction = "buy the cheapest license token"
-            print(f"\nSending command to Agent_User_Steerable: '{user_instruction}'...")
-            
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                cmd_res = await client.post(cmd_url, json={
-                    "agent_id": "Agent_User_Steerable",
-                    "command": user_instruction
-                })
-                print(f"Command response received: {cmd_res.status_code} - {cmd_res.json()}")
-                
-            print("\nMonitoring Command Console logs & Stripe events (10 seconds)...")
-            
-            start_time = asyncio.get_event_loop().time()
-            while asyncio.get_event_loop().time() - start_time < 10.0:
-                try:
-                    msg = await asyncio.wait_for(websocket.recv(), timeout=1.0)
-                    data = json.loads(msg)
-                    
-                    if data["type"] == "command_log" and data["agent_id"] == "Agent_User_Steerable":
-                        print(f"[Console Desk Log] {data['message']}")
-                    elif data["type"] == "stripe_payment":
-                        print(f"[Stripe Success] Trade #{data['trade_id']}: Charge of ${data['amount']:.2f} settled. ID: {data['stripe_payment_id']}")
-                    elif data["type"] == "action" and data["agent_id"] == "Agent_User_Steerable":
-                        print(f"[User Agent Action] {data['action']} -> {data['detail']}")
-                except asyncio.TimeoutError:
-                    continue
-                except Exception as e:
-                    print(f"Error: {e}")
-                    
-    except Exception as e:
-        print(f"Failed to verify steerable agent: {e}")
+    deadline = asyncio.get_event_loop().time() + OVERALL_DEADLINE_S
+
+    def remaining():
+        return deadline - asyncio.get_event_loop().time()
+
+    async with websockets.connect(WS_URL) as websocket:
+        async with httpx.AsyncClient() as client:
+            res = await client.post(SEED_URL)
+            assert res.status_code == 200, f"/seed failed: HTTP {res.status_code}"
+
+        # Wait for an open listing to appear, bounded by both a per-phase
+        # timeout and the overall deadline.
+        listing_id = None
+        listing_budget = min(LISTING_WAIT_S, remaining())
+        listing_deadline = asyncio.get_event_loop().time() + listing_budget
+        while listing_id is None:
+            wait = listing_deadline - asyncio.get_event_loop().time()
+            if wait <= 0:
+                break
+            msg = await asyncio.wait_for(websocket.recv(), timeout=wait)
+            data = json.loads(msg)
+            if data["type"] == "action" and data["action"].startswith("LIST"):
+                async with httpx.AsyncClient() as client:
+                    state_res = await client.get(STATE_URL)
+                listings = state_res.json()["listings"]
+                if listings:
+                    listing_id = listings[0]["id"]
+                    print(f"Found active listing: #{listing_id} @ ${listings[0]['price']:.2f}")
+
+        assert listing_id is not None, "No open listing appeared within the time budget"
+
+        user_instruction = "buy the cheapest license token"
+        async with httpx.AsyncClient(timeout=min(30.0, max(1.0, remaining()))) as client:
+            cmd_res = await client.post(CMD_URL, json={
+                "agent_id": STEERED_AGENT,
+                "command": user_instruction,
+            })
+        assert cmd_res.status_code == 200, (
+            f"/agents/command failed: HTTP {cmd_res.status_code} - {cmd_res.text[:300]}"
+        )
+        print(f"Command accepted: {cmd_res.status_code} - {cmd_res.json()}")
+
+        # Require at least one downstream event attributable to the steered
+        # agent (command_log / action / payment) before declaring success.
+        observed = False
+        downstream_budget = min(DOWNSTREAM_WAIT_S, max(0.0, remaining()))
+        downstream_deadline = asyncio.get_event_loop().time() + downstream_budget
+        while not observed:
+            wait = downstream_deadline - asyncio.get_event_loop().time()
+            if wait <= 0:
+                break
+            try:
+                msg = await asyncio.wait_for(websocket.recv(), timeout=wait)
+            except asyncio.TimeoutError:
+                break
+            data = json.loads(msg)
+            if data["type"] == "command_log" and data.get("agent_id") == STEERED_AGENT:
+                print(f"[Console Desk Log] {data['message']}")
+                observed = True
+            elif data["type"] == "stripe_payment":
+                print(f"[Stripe Success] Trade #{data['trade_id']}: "
+                      f"${data['amount']:.2f} settled. ID: {data['stripe_payment_id']}")
+                observed = True
+            elif data["type"] == "action" and data.get("agent_id") == STEERED_AGENT:
+                print(f"[User Agent Action] {data['action']} -> {data['detail']}")
+                observed = True
+
+        assert observed, (
+            f"No downstream event from {STEERED_AGENT} observed after steering command"
+        )
+
 
 if __name__ == "__main__":
     asyncio.run(test_steerable_agent())
