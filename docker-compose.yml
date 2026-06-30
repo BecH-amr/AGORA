@@ -1,0 +1,67 @@
+# docker-compose.yml — Hermes Operator Agent (fully autonomous, zero interactive setup)
+#
+# The `hermes-bootstrap` one-shot service seeds the /opt/data volume on FIRST run only:
+#   - config.yaml    Nemotron 3 Ultra model; every other setting = Hermes built-in defaults
+#   - .env           the nvapi key (from your .env LLM_API_KEY)
+#   - skills/agora   the moderator skill, chowned to uid 10000
+#   - cron/jobs.json recurring "* * * * *" agora-mod job (deliver=local)
+# Then `hermes` gateway starts with everything pre-configured — no wizard, no TUI, no /cron add.
+#
+# Usage:
+#   1. Put your NVIDIA key in .env:   LLM_API_KEY=nvapi-...
+#   2. Start everything:              docker compose up -d
+#   3. (optional) Open the TUI:       docker compose exec -it hermes /opt/hermes/.venv/bin/hermes
+#
+# Re-seed from scratch:  docker compose down -v && docker compose up -d
+# Watch the cron fire:   docker compose logs -f hermes | grep -i cron
+# Cron health:           docker compose exec -u 10000 hermes /opt/hermes/.venv/bin/hermes cron list
+
+services:
+  # ── One-shot bootstrap: seeds config + skill + cron into the volume ──
+  hermes-bootstrap:
+    image: nousresearch/hermes-agent:latest
+    container_name: hermes-bootstrap
+    user: root                       # needs root to chown /opt/data to uid 10000
+    restart: "no"
+    # CRITICAL: bypass the image's s6-overlay entrypoint. Without this, the image's own
+    # 01-hermes-setup runs first and creates config.yaml with a DEFAULT provider, which makes
+    # our bootstrap skip the model seeding. With entrypoint cleared, our script runs directly
+    # on the fresh volume — then the main `hermes` container's setup sees our config and migrates
+    # it (adds missing keys, never overwrites — per Hermes docs).
+    entrypoint: []
+    volumes:
+      - hermes_data:/opt/data
+      - ./skills/agora:/opt/agora-skill:ro
+      - ./docker/hermes_bootstrap.py:/bootstrap.py:ro
+    environment:
+      # Reuses the same NVIDIA key the host Agora app uses (read from .env).
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - HERMES_HOME=/opt/data
+    command: ["/opt/hermes/.venv/bin/python", "/bootstrap.py"]
+
+  # ── The gateway: starts only after bootstrap exits 0 ──
+  hermes:
+    image: nousresearch/hermes-agent:latest
+    container_name: hermes
+    restart: unless-stopped
+    command: gateway run
+    depends_on:
+      hermes-bootstrap:
+        condition: service_completed_successfully
+    ports:
+      - "8642:8642"   # gateway API (health endpoint + OpenAI-compatible server)
+    volumes:
+      - hermes_data:/opt/data            # shared with bootstrap — holds config, skills, cron
+      - ./skills/agora:/opt/agora-skill:ro   # read-only staging copy (bootstrap installs into volume)
+    environment:
+      # HERMES_DASHBOARD intentionally OFF — we use the Agora dashboard, not Hermes's own web UI.
+      - AGORA_BASE_URL=http://host.docker.internal:8000   # reach Agora running on the host
+      - AGORA_OPERATOR_TOKEN=agora_secure_operator_token_123
+      # Headless cron ticks run the agora skill without waiting for interactive hook approval,
+      # so the recurring moderator fire is fully autonomous (no stalled TUI prompt).
+      - HERMES_ACCEPT_HOOKS=1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  hermes_data:

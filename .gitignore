@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+.env
+.hermes/
+.mypy_cache/
+.qodo/
+.ruff_cache/
+docs/
+.claude/

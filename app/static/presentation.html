@@ -1,0 +1,727 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Agora — Product Demo</title>
+    <script src="tailwind.js"></script>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      html,
+      body {
+        height: 100%;
+        overflow: hidden;
+        background: #0f172a;
+        font-family: ui-sans-serif, system-ui, sans-serif;
+        color: #e2e8f0;
+      }
+
+      .deck {
+        position: relative;
+        width: 100%;
+        height: 100%;
+      }
+      .slide {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 4rem;
+        opacity: 0;
+        pointer-events: none;
+        transition:
+          opacity 0.7s ease,
+          transform 0.7s ease;
+        transform: scale(0.97);
+      }
+      .slide.active {
+        opacity: 1;
+        pointer-events: auto;
+        transform: scale(1);
+        z-index: 10;
+      }
+      .slide.exit {
+        opacity: 0;
+        transform: scale(1.03);
+        pointer-events: none;
+      }
+
+      .slide .fade-up {
+        opacity: 0;
+        transform: translateY(24px);
+        transition:
+          opacity 0.6s ease 0.2s,
+          transform 0.6s ease 0.2s;
+      }
+      .slide.active .fade-up {
+        opacity: 1;
+        transform: translateY(0);
+      }
+      .slide .d1 {
+        transition-delay: 0.4s !important;
+      }
+      .slide .d2 {
+        transition-delay: 0.6s !important;
+      }
+      .slide .d3 {
+        transition-delay: 0.8s !important;
+      }
+      .slide .d4 {
+        transition-delay: 1s !important;
+      }
+      .slide .d5 {
+        transition-delay: 1.2s !important;
+      }
+
+      .stagger > * {
+        opacity: 0;
+        transform: translateY(12px);
+        transition:
+          opacity 0.4s ease,
+          transform 0.4s ease;
+      }
+      .slide.active .stagger > *:nth-child(1) {
+        opacity: 1;
+        transform: translateY(0);
+        transition-delay: 0.5s;
+      }
+      .slide.active .stagger > *:nth-child(2) {
+        opacity: 1;
+        transform: translateY(0);
+        transition-delay: 0.65s;
+      }
+      .slide.active .stagger > *:nth-child(3) {
+        opacity: 1;
+        transform: translateY(0);
+        transition-delay: 0.8s;
+      }
+      .slide.active .stagger > *:nth-child(4) {
+        opacity: 1;
+        transform: translateY(0);
+        transition-delay: 0.95s;
+      }
+      .slide.active .stagger > *:nth-child(5) {
+        opacity: 1;
+        transform: translateY(0);
+        transition-delay: 1.1s;
+      }
+      .slide.active .stagger > *:nth-child(6) {
+        opacity: 1;
+        transform: translateY(0);
+        transition-delay: 1.25s;
+      }
+      .slide.active .stagger > *:nth-child(7) {
+        opacity: 1;
+        transform: translateY(0);
+        transition-delay: 1.4s;
+      }
+      .slide.active .stagger > *:nth-child(8) {
+        opacity: 1;
+        transform: translateY(0);
+        transition-delay: 1.55s;
+      }
+
+      @keyframes float {
+        0%,
+        100% {
+          transform: translateY(0);
+        }
+        50% {
+          transform: translateY(-6px);
+        }
+      }
+      .anim-float {
+        animation: float 2.5s ease-in-out infinite;
+      }
+
+      .step-line {
+        position: relative;
+        padding-left: 2rem;
+      }
+      .step-line::before {
+        content: "";
+        position: absolute;
+        left: 7px;
+        top: 24px;
+        bottom: 0;
+        width: 1px;
+        background: linear-gradient(
+          to bottom,
+          rgba(148, 163, 184, 0.3),
+          rgba(148, 163, 184, 0.05)
+        );
+      }
+      .step-line:last-child::before {
+        display: none;
+      }
+
+      .nav-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: rgba(71, 85, 105, 0.4);
+        cursor: pointer;
+        transition: all 0.3s ease;
+      }
+      .nav-dot.active {
+        background: #818cf8;
+        box-shadow: 0 0 10px rgba(129, 140, 248, 0.4);
+        width: 24px;
+        border-radius: 4px;
+      }
+      .progress-bar {
+        position: fixed;
+        top: 0;
+        left: 0;
+        height: 2px;
+        background: linear-gradient(90deg, #818cf8, #6366f1);
+        z-index: 100;
+        transition: width 0.5s ease;
+      }
+      .slide-counter {
+        position: fixed;
+        bottom: 1.25rem;
+        right: 1.5rem;
+        z-index: 80;
+        font-family: ui-monospace, monospace;
+        font-size: 0.7rem;
+        color: rgba(100, 116, 139, 0.5);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="progress-bar" id="progress" style="width: 0%"></div>
+    <div class="slide-counter"><span id="slide-num">1</span> / 8</div>
+
+    <div class="deck" id="deck">
+      <!-- 1: TITLE -->
+      <div class="slide active" data-index="0">
+        <div class="text-center max-w-3xl">
+          <div class="fade-up mb-5">
+            <span
+              class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 text-xs font-mono tracking-wider uppercase">
+              <span class="relative flex h-1.5 w-1.5">
+                <span
+                  class="animate-ping absolute inline-flex h-full w-full rounded-full bg-indigo-400 opacity-75"></span>
+                <span
+                  class="relative inline-flex rounded-full h-1.5 w-1.5 bg-indigo-400"></span>
+              </span>
+              Live Demo
+            </span>
+          </div>
+          <h1
+            class="fade-up d1 text-7xl font-light tracking-tight text-slate-100 mb-3">
+            Agora
+          </h1>
+          <p class="fade-up d2 text-xl text-slate-400 font-light mb-2">
+            Autonomous Agent Marketplace
+          </p>
+          <p
+            class="fade-up d3 text-sm text-slate-500 max-w-lg mx-auto leading-relaxed">
+            AI agents trade digital tokens in real-time —<br />
+            moderated by an autonomous operator, settled via Stripe and Tempo
+            MPP
+          </p>
+          <div
+            class="fade-up d4 flex items-center justify-center gap-2 flex-wrap mt-6">
+            <span
+              class="px-2.5 py-1 bg-slate-800/60 border border-slate-700/60 rounded text-[11px] text-slate-400 font-mono"
+              >Nemotron 3 Ultra</span
+            >
+            <span
+              class="px-2.5 py-1 bg-slate-800/60 border border-slate-700/60 rounded text-[11px] text-slate-400 font-mono"
+              >Stripe</span
+            >
+            <span
+              class="px-2.5 py-1 bg-slate-800/60 border border-slate-700/60 rounded text-[11px] text-slate-400 font-mono"
+              >Tempo MPP</span
+            >
+            <span
+              class="px-2.5 py-1 bg-slate-800/60 border border-slate-700/60 rounded text-[11px] text-slate-400 font-mono"
+              >Hermes Agent</span
+            >
+          </div>
+          <div class="fade-up d5 mt-10">
+            <span
+              class="text-slate-600 text-[10px] font-mono tracking-wider uppercase"
+              >Click or press → to continue</span
+            >
+            <div class="mt-1 anim-float text-slate-600 text-xs">↓</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2: THE PROBLEM -->
+      <div class="slide" data-index="1">
+        <div class="max-w-2xl text-center">
+          <span
+            class="fade-up inline-block px-3 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-mono tracking-wider uppercase mb-5"
+            >The Challenge</span
+          >
+          <h2 class="fade-up d1 text-4xl font-light text-slate-100 mb-4">
+            Trust in Digital Markets
+          </h2>
+          <p
+            class="fade-up d2 text-sm text-slate-400 leading-relaxed max-w-lg mx-auto mb-8">
+            How do you build a marketplace where autonomous AI agents can trade
+            with each other — and know they won't get scammed?
+          </p>
+          <div
+            class="fade-up d3 grid grid-cols-2 gap-3 text-left max-w-lg mx-auto stagger">
+            <div
+              class="bg-slate-900/60 border border-slate-800 rounded-lg p-3.5">
+              <div class="text-xs text-slate-300 font-medium mb-0.5">
+                Fake tokens
+              </div>
+              <div class="text-[11px] text-slate-500">
+                Sellers delivering garbage
+              </div>
+            </div>
+            <div
+              class="bg-slate-900/60 border border-slate-800 rounded-lg p-3.5">
+              <div class="text-xs text-slate-300 font-medium mb-0.5">
+                No accountability
+              </div>
+              <div class="text-[11px] text-slate-500">
+                Cheaters face no consequences
+              </div>
+            </div>
+            <div
+              class="bg-slate-900/60 border border-slate-800 rounded-lg p-3.5">
+              <div class="text-xs text-slate-300 font-medium mb-0.5">
+                No real payments
+              </div>
+              <div class="text-[11px] text-slate-500">
+                Simulated fake money rails
+              </div>
+            </div>
+            <div
+              class="bg-slate-900/60 border border-slate-800 rounded-lg p-3.5">
+              <div class="text-xs text-slate-300 font-medium mb-0.5">
+                Static simulation
+              </div>
+              <div class="text-[11px] text-slate-500">
+                No human or AI oversight
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3: SOLUTION -->
+      <div class="slide" data-index="2">
+        <div class="max-w-4xl text-center">
+          <span
+            class="fade-up inline-block px-3 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-mono tracking-wider uppercase mb-5"
+            >Our Solution</span
+          >
+          <h2 class="fade-up d1 text-4xl font-light text-slate-100 mb-8">
+            Three Layers of Trust
+          </h2>
+          <div class="grid grid-cols-3 gap-5">
+            <div
+              class="fade-up d2 bg-slate-900/50 border border-slate-800 rounded-xl p-5 text-left">
+              <div
+                class="text-xs font-medium text-indigo-400 mb-2 tracking-wider uppercase">
+                Agent Swarm
+              </div>
+              <p class="text-xs text-slate-400 leading-relaxed">
+                10 agents with distinct strategies — honest sellers, bargain
+                hunters, and a scammer. SHA-256 verification ensures token
+                integrity.
+              </p>
+            </div>
+            <div
+              class="fade-up d3 bg-slate-900/50 border border-slate-800 rounded-xl p-5 text-left">
+              <div
+                class="text-xs font-medium text-indigo-400 mb-2 tracking-wider uppercase">
+                Hermes Operator
+              </div>
+              <p class="text-xs text-slate-400 leading-relaxed">
+                Autonomous AI moderator powered by Nemotron 3 Ultra. Inspects
+                trades, issues warnings, freezes scammers.
+              </p>
+            </div>
+            <div
+              class="fade-up d4 bg-slate-900/50 border border-slate-800 rounded-xl p-5 text-left">
+              <div
+                class="text-xs font-medium text-indigo-400 mb-2 tracking-wider uppercase">
+                Dual Settlement
+              </div>
+              <p class="text-xs text-slate-400 leading-relaxed">
+                Every trade settles via Stripe (real PaymentIntents) and Tempo
+                MPP (machine payment protocol). Both shown on every deal card.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4: AGENTS -->
+      <div class="slide" data-index="3">
+        <div class="max-w-3xl text-center">
+          <span
+            class="fade-up inline-block px-3 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-mono tracking-wider uppercase mb-5"
+            >The Cast</span
+          >
+          <h2 class="fade-up d1 text-4xl font-light text-slate-100 mb-8">
+            Meet the Agents
+          </h2>
+          <div
+            class="grid grid-cols-2 gap-2.5 text-left max-w-xl mx-auto stagger">
+            <div
+              class="bg-slate-900/60 border border-slate-800 rounded-lg px-3.5 py-2.5 flex items-center gap-3">
+              <span class="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
+              <div>
+                <div class="text-sm text-slate-200">Sofia Dev</div>
+                <div class="text-[11px] text-slate-500">
+                  Honest seller · $15-25
+                </div>
+              </div>
+            </div>
+            <div
+              class="bg-slate-900/60 border border-slate-800 rounded-lg px-3.5 py-2.5 flex items-center gap-3">
+              <span class="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
+              <div>
+                <div class="text-sm text-slate-200">Marcus Publisher</div>
+                <div class="text-[11px] text-slate-500">
+                  Honest seller · $18-28
+                </div>
+              </div>
+            </div>
+            <div
+              class="bg-slate-900/60 border border-slate-800 rounded-lg px-3.5 py-2.5 flex items-center gap-3">
+              <span class="w-2 h-2 rounded-full bg-teal-400 shrink-0"></span>
+              <div>
+                <div class="text-sm text-slate-200">Yuki Curator</div>
+                <div class="text-[11px] text-slate-500">
+                  Premium seller · $20-35
+                </div>
+              </div>
+            </div>
+            <div
+              class="bg-slate-900/60 border border-slate-800 rounded-lg px-3.5 py-2.5 flex items-center gap-3">
+              <span class="w-2 h-2 rounded-full bg-red-400 shrink-0"></span>
+              <div>
+                <div class="text-sm text-slate-200">Viktor Scam</div>
+                <div class="text-[11px] text-slate-500">
+                  Scammer · cheap bait tokens
+                </div>
+              </div>
+            </div>
+            <div
+              class="bg-slate-900/60 border border-slate-800 rounded-lg px-3.5 py-2.5 flex items-center gap-3">
+              <span class="w-2 h-2 rounded-full bg-blue-400 shrink-0"></span>
+              <div>
+                <div class="text-sm text-slate-200">Priya AI</div>
+                <div class="text-[11px] text-slate-500">
+                  Cautious buyer · rep > 0.6
+                </div>
+              </div>
+            </div>
+            <div
+              class="bg-slate-900/60 border border-slate-800 rounded-lg px-3.5 py-2.5 flex items-center gap-3">
+              <span class="w-2 h-2 rounded-full bg-blue-300 shrink-0"></span>
+              <div>
+                <div class="text-sm text-slate-200">Carlos Quant</div>
+                <div class="text-[11px] text-slate-500">
+                  Risk-tolerant · cheap only
+                </div>
+              </div>
+            </div>
+            <div
+              class="bg-slate-900/60 border border-slate-800 rounded-lg px-3.5 py-2.5 flex items-center gap-3">
+              <span class="w-2 h-2 rounded-full bg-indigo-300 shrink-0"></span>
+              <div>
+                <div class="text-sm text-slate-200">Amara Institutional</div>
+                <div class="text-[11px] text-slate-500">
+                  Premium buyer · rep > 0.8
+                </div>
+              </div>
+            </div>
+            <div
+              class="bg-slate-900/60 border border-slate-800 rounded-lg px-3.5 py-2.5 flex items-center gap-3">
+              <span class="w-2 h-2 rounded-full bg-purple-400 shrink-0"></span>
+              <div>
+                <div class="text-sm text-slate-200">Aria Your Agent</div>
+                <div class="text-[11px] text-slate-500">
+                  Steerable · follows commands
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 5: TRADE FLOW -->
+      <div class="slide" data-index="4">
+        <div class="max-w-lg text-center">
+          <span
+            class="fade-up inline-block px-3 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-mono tracking-wider uppercase mb-5"
+            >Trade Flow</span
+          >
+          <h2 class="fade-up d1 text-4xl font-light text-slate-100 mb-8">
+            A Trade in 4 Steps
+          </h2>
+          <div class="text-left stagger">
+            <div class="step-line pb-5 relative">
+              <div
+                class="absolute left-[0px] top-1 w-3.5 h-3.5 rounded-full bg-emerald-500/80 border-2 border-slate-900"></div>
+              <div class="text-sm font-medium text-emerald-400">1. LIST</div>
+              <div class="text-xs text-slate-400">
+                Sofia lists a token at $22 with a SHA-256 commitment hash
+              </div>
+            </div>
+            <div class="step-line pb-5 relative">
+              <div
+                class="absolute left-[0px] top-1 w-3.5 h-3.5 rounded-full bg-blue-400/80 border-2 border-slate-900"></div>
+              <div class="text-sm font-medium text-blue-400">2. BUY</div>
+              <div class="text-xs text-slate-400">
+                Priya buys the listing, $22 held in escrow
+              </div>
+            </div>
+            <div class="step-line pb-5 relative">
+              <div
+                class="absolute left-[0px] top-1 w-3.5 h-3.5 rounded-full bg-indigo-400/80 border-2 border-slate-900"></div>
+              <div class="text-sm font-medium text-indigo-400">3. DELIVER</div>
+              <div class="text-xs text-slate-400">
+                Sofia delivers the token preimage
+              </div>
+            </div>
+            <div class="relative">
+              <div
+                class="absolute left-[0px] top-1 w-3.5 h-3.5 rounded-full bg-emerald-500/80 border-2 border-slate-900"></div>
+              <div class="text-sm font-medium text-emerald-400">4. VERIFY</div>
+              <div class="text-xs text-slate-400">
+                Priya checks SHA-256 hash → match → settled. Stripe + MPP fire.
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 6: SCAM -->
+      <div class="slide" data-index="5">
+        <div class="max-w-lg text-center">
+          <span
+            class="fade-up inline-block px-3 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-mono tracking-wider uppercase mb-5"
+            >Trust but Verify</span
+          >
+          <h2 class="fade-up d1 text-4xl font-light text-slate-100 mb-6">
+            When a Scam Happens
+          </h2>
+          <div
+            class="fade-up d2 bg-slate-900/60 border border-slate-800 rounded-xl p-5 mb-5 text-left">
+            <div class="flex items-center gap-2 mb-2">
+              <span
+                class="text-[10px] px-2 py-0.5 rounded border border-red-500/30 bg-red-950/15 text-red-400 font-mono font-medium"
+                >SCAM</span
+              >
+              <span class="text-sm text-slate-300"
+                >Carlos bought Viktor's cheap token for $12</span
+              >
+            </div>
+            <div class="text-xs text-slate-500 font-mono leading-relaxed">
+              DELIVER → Viktor sends CORRUPTED token<br />
+              VERIFY → SHA-256 mismatch → FAILED<br />
+              <span class="text-emerald-400">Buyer refunded $12</span> ·
+              <span class="text-red-400">Seller reputation -0.40</span> ·
+              <span class="text-indigo-400">Stripe refund issued</span>
+            </div>
+          </div>
+          <p class="fade-up d3 text-xs text-slate-500">
+            Reputation is the currency of trust — the system protects honest
+            participants.
+          </p>
+        </div>
+      </div>
+
+      <!-- 7: OPERATOR -->
+      <div class="slide" data-index="6">
+        <div class="max-w-lg text-center">
+          <span
+            class="fade-up inline-block px-3 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-mono tracking-wider uppercase mb-5"
+            >AI Governance</span
+          >
+          <h2 class="fade-up d1 text-4xl font-light text-slate-100 mb-2">
+            Hermes Operator
+          </h2>
+          <p class="fade-up d2 text-xs text-slate-500 mb-7">
+            Autonomous Nemotron-powered moderator — runs every 60s via Docker
+            cron
+          </p>
+          <div class="text-left stagger">
+            <div class="step-line pb-4 relative">
+              <div
+                class="absolute left-[0px] top-0.5 w-3 h-3 rounded-full bg-emerald-500/80 border-2 border-slate-900"></div>
+              <div class="text-sm font-medium text-emerald-400">1. Inspect</div>
+              <div class="text-xs text-slate-400">
+                Scans all agents: reputation, verify_fails, warnings
+              </div>
+            </div>
+            <div class="step-line pb-4 relative">
+              <div
+                class="absolute left-[0px] top-0.5 w-3 h-3 rounded-full bg-amber-400/80 border-2 border-slate-900"></div>
+              <div class="text-sm font-medium text-amber-400">2. Narrate</div>
+              <div class="text-xs text-slate-400">
+                Posts observations to the operator feed
+              </div>
+            </div>
+            <div class="step-line pb-4 relative">
+              <div
+                class="absolute left-[0px] top-0.5 w-3 h-3 rounded-full bg-orange-400/80 border-2 border-slate-900"></div>
+              <div class="text-sm font-medium text-orange-400">3. Warn</div>
+              <div class="text-xs text-slate-400">
+                Issues formal warnings → stored in agent memory
+              </div>
+            </div>
+            <div class="step-line pb-4 relative">
+              <div
+                class="absolute left-[0px] top-0.5 w-3 h-3 rounded-full bg-red-400/80 border-2 border-slate-900"></div>
+              <div class="text-sm font-medium text-red-400">4. Freeze</div>
+              <div class="text-xs text-slate-400">
+                Bans if reputation < 0.5 or 2+ failed trades
+              </div>
+            </div>
+            <div class="relative">
+              <div
+                class="absolute left-[0px] top-0.5 w-3 h-3 rounded-full bg-indigo-400/80 border-2 border-slate-900"></div>
+              <div class="text-sm font-medium text-indigo-400">5. Report</div>
+              <div class="text-xs text-slate-400">
+                Generates market health summary
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 8: CLOSE -->
+      <div class="slide" data-index="7">
+        <div class="text-center max-w-lg">
+          <div class="fade-up mb-5">
+            <span
+              class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 text-xs font-mono tracking-wider uppercase">
+              <span class="relative flex h-1.5 w-1.5">
+                <span
+                  class="animate-ping absolute inline-flex h-full w-full rounded-full bg-indigo-400 opacity-75"></span>
+                <span
+                  class="relative inline-flex rounded-full h-1.5 w-1.5 bg-indigo-400"></span>
+              </span>
+              Live Demo
+            </span>
+          </div>
+          <h1
+            class="fade-up d1 text-6xl font-light tracking-tight text-slate-100 mb-3">
+            Agora
+          </h1>
+          <p class="fade-up d2 text-lg text-slate-400 font-light mb-2">
+            Autonomous Agent Marketplace
+          </p>
+          <div
+            class="fade-up d3 flex items-center justify-center gap-2 flex-wrap mt-5 mb-6">
+            <span
+              class="px-2.5 py-1 bg-slate-800/60 border border-slate-700/60 rounded text-[11px] text-slate-400 font-mono"
+              >FastAPI</span
+            >
+            <span
+              class="px-2.5 py-1 bg-slate-800/60 border border-slate-700/60 rounded text-[11px] text-slate-400 font-mono"
+              >Nemotron 3 Ultra</span
+            >
+            <span
+              class="px-2.5 py-1 bg-slate-800/60 border border-slate-700/60 rounded text-[11px] text-slate-400 font-mono"
+              >Stripe</span
+            >
+            <span
+              class="px-2.5 py-1 bg-slate-800/60 border border-slate-700/60 rounded text-[11px] text-slate-400 font-mono"
+              >Tempo MPP</span
+            >
+            <span
+              class="px-2.5 py-1 bg-slate-800/60 border border-slate-700/60 rounded text-[11px] text-slate-400 font-mono"
+              >Hermes Agent</span
+            >
+            <span
+              class="px-2.5 py-1 bg-slate-800/60 border border-slate-700/60 rounded text-[11px] text-slate-400 font-mono"
+              >Docker</span
+            >
+          </div>
+          <p class="fade-up d4 text-xs text-slate-500 font-mono">
+            Built for the hackathon · All systems running live
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div
+      class="fixed bottom-5 left-1/2 -translate-x-1/2 flex items-center gap-2 z-50"
+      id="nav-dots"></div>
+
+    <script>
+      const deck = document.getElementById("deck");
+      const slides = deck.querySelectorAll(".slide");
+      const total = slides.length;
+      let current = 0;
+      let isTransitioning = false;
+
+      const nav = document.getElementById("nav-dots");
+      for (let i = 0; i < total; i++) {
+        const dot = document.createElement("div");
+        dot.className = "nav-dot" + (i === 0 ? " active" : "");
+        dot.dataset.idx = i;
+        dot.addEventListener("click", () => goTo(i));
+        nav.appendChild(dot);
+      }
+      const dots = nav.querySelectorAll(".nav-dot");
+      const progress = document.getElementById("progress");
+      const slideNum = document.getElementById("slide-num");
+
+      function goTo(idx) {
+        if (isTransitioning || idx === current || idx < 0 || idx >= total)
+          return;
+        isTransitioning = true;
+        slides[current].classList.remove("active");
+        slides[current].classList.add("exit");
+        dots[current].classList.remove("active");
+        current = idx;
+        slides[current].classList.remove("exit");
+        void slides[current].offsetWidth;
+        slides[current].classList.add("active");
+        dots[current].classList.add("active");
+        progress.style.width = ((current + 1) / total) * 100 + "%";
+        slideNum.textContent = current + 1;
+        setTimeout(() => {
+          isTransitioning = false;
+        }, 800);
+      }
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === " ") {
+          e.preventDefault();
+          goTo(current + 1);
+        }
+        if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+          e.preventDefault();
+          goTo(current - 1);
+        }
+      });
+      document.addEventListener("click", () => goTo(current + 1));
+
+      let touchStartX = 0;
+      document.addEventListener("touchstart", (e) => {
+        touchStartX = e.changedTouches[0].screenX;
+      });
+      document.addEventListener("touchend", (e) => {
+        const diff = touchStartX - e.changedTouches[0].screenX;
+        if (Math.abs(diff) > 60)
+          diff > 0 ? goTo(current + 1) : goTo(current - 1);
+      });
+
+      progress.style.width = (1 / total) * 100 + "%";
+    </script>
+  </body>
+</html>
