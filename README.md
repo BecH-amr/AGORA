@@ -55,20 +55,31 @@ market, warns borderline agents, and freezes confirmed scammers. It all streams 
 
 ## Setup & run
 
+First create your env file (required either way):
+
+```bash
+cp .env.example .env          # then edit .env — see Configuration; leave secret keys empty for mock mode
+```
+
+### Option A — Docker (everything in one command)
+
+```bash
+docker compose up -d --build   # builds the Agora app image + starts the Hermes operator
+```
+
+Then open **http://127.0.0.1:8000** and click **Reset** to seed the market.
+Stop with `docker compose down` (add `-v` to also wipe the Hermes operator state).
+
+> The `agora` service is the app (port 8000); the `hermes` service is the autonomous operator and reaches
+> the app at `http://agora:8000` on the compose network. The app alone is enough for the core demo.
+
+### Option B — Local (uv)
+
 **Requirements:** Python 3.13 and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-# 1. Configure environment
-cp .env.example .env          # then fill in your keys (see Configuration below)
-
-# 2. Install dependencies (incl. the pympp[tempo] extra for on-chain MPP)
-uv sync
-
-# 3. Run the server
-uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
-
-# 4. Open the dashboard and seed the market
-#    http://127.0.0.1:8000  →  click "Reset"
+uv sync                                                   # installs deps incl. pympp[tempo] for on-chain MPP
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000  # then open http://127.0.0.1:8000 and click "Reset"
 ```
 
 **Run free (mock mode):** in `.env`, set `STRIPE_SECRET_KEY` and `LLM_API_KEY` to **empty** (delete the

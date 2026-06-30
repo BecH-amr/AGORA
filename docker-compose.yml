@@ -17,6 +17,17 @@
 # Cron health:           docker compose exec -u 10000 hermes /opt/hermes/.venv/bin/hermes cron list
 
 services:
+  # ── Agora app: FastAPI marketplace + live dashboard (http://localhost:8000) ──
+  agora:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: agora
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8000:8000"
+
   # ── One-shot bootstrap: seeds config + skill + cron into the volume ──
   hermes-bootstrap:
     image: nousresearch/hermes-agent:latest
@@ -48,6 +59,8 @@ services:
     depends_on:
       hermes-bootstrap:
         condition: service_completed_successfully
+      agora:
+        condition: service_started
     ports:
       - "8642:8642"   # gateway API (health endpoint + OpenAI-compatible server)
     volumes:
@@ -55,7 +68,7 @@ services:
       - ./skills/agora:/opt/agora-skill:ro   # read-only staging copy (bootstrap installs into volume)
     environment:
       # HERMES_DASHBOARD intentionally OFF — we use the Agora dashboard, not Hermes's own web UI.
-      - AGORA_BASE_URL=http://host.docker.internal:8000   # reach Agora running on the host
+      - AGORA_BASE_URL=http://agora:8000   # reach the Agora app container on the compose network
       - AGORA_OPERATOR_TOKEN=agora_secure_operator_token_123
       # Headless cron ticks run the agora skill without waiting for interactive hook approval,
       # so the recurring moderator fire is fully autonomous (no stalled TUI prompt).
