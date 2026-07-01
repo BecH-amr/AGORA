@@ -8,6 +8,7 @@ import httpx
 from .config import (
     LLM_API_BASE,
     LLM_API_KEY,
+    LLM_COST_PER_1M_TOKENS,
     LLM_FALLBACK_MODEL,
     LLM_MAX_CONCURRENCY,
     LLM_MAX_RETRIES,
@@ -30,9 +31,22 @@ class LLMClient:
         self.api_base = LLM_API_BASE
         self.model = LLM_MODEL
         self.semaphore = asyncio.Semaphore(LLM_MAX_CONCURRENCY)
+        self.total_prompt_tokens = 0
+        self.total_completion_tokens = 0
+        self.total_calls = 0
 
         if not self.api_key:
             logger.warning("No LLM_API_KEY or OPENAI_API_KEY found. Running in MOCK/SIMULATION mode.")
+
+    def cost_usd(self) -> float:
+        """Estimated inference spend so far, blended $/1M tokens from config."""
+        tokens = self.total_prompt_tokens + self.total_completion_tokens
+        return tokens / 1_000_000 * LLM_COST_PER_1M_TOKENS
+
+    def reset_usage(self) -> None:
+        self.total_prompt_tokens = 0
+        self.total_completion_tokens = 0
+        self.total_calls = 0
 
     async def _try_model(self, model: str, system_prompt: str, user_prompt: str) -> str:
         """Single attempt against one model. Returns content or raises."""
@@ -54,6 +68,10 @@ class LLMClient:
             response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()
             data = response.json()
+            usage = data.get("usage") or {}
+            self.total_prompt_tokens += usage.get("prompt_tokens", 0) or 0
+            self.total_completion_tokens += usage.get("completion_tokens", 0) or 0
+            self.total_calls += 1
             msg = data["choices"][0]["message"]
             content = (msg.get("content") or "").strip()
             if not content:

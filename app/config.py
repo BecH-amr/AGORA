@@ -55,6 +55,7 @@ LLM_TEMPERATURE: float = _require_float("LLM_TEMPERATURE")
 LLM_MAX_TOKENS: int = _require_int("LLM_MAX_TOKENS")
 LLM_MAX_RETRIES: int = _require_int("LLM_MAX_RETRIES")
 LLM_RETRY_DELAY: float = _require_float("LLM_RETRY_DELAY")
+LLM_COST_PER_1M_TOKENS: float = float(_optional("LLM_COST_PER_1M_TOKENS") or 0.60)
 
 MARKET_MODE: str = _require("MARKET_MODE").lower()
 MODERATOR_MODE: str = _require("MODERATOR_MODE")

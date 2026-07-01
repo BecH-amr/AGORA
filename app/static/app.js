@@ -166,6 +166,7 @@ async function fetchState() {
 
     renderAgents(state.agents, state.max_agents);
     renderDeals(state.transactions);
+    renderTreasury(state.ops);
 
     updateOrderBookStrip(state.listings);
     updateStripeBadge(state.transactions);
@@ -781,6 +782,22 @@ function renderDeals(transactions) {
         `;
     dealsList.appendChild(card);
   });
+}
+
+function renderTreasury(ops) {
+  if (!ops) return;
+  const set = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.innerText = val;
+  };
+  set("ops-revenue", `$${(ops.fee_revenue || 0).toFixed(2)}`);
+  set("ops-cost", `-$${(ops.llm_cost || 0).toFixed(2)}`);
+  const p = ops.net_pnl || 0;
+  set("ops-pnl", `${p < 0 ? "-" : ""}$${Math.abs(p).toFixed(2)}`);
+  set(
+    "ops-note",
+    `${(ops.llm_calls || 0).toLocaleString()} agent decisions · ${(ops.llm_tokens || 0).toLocaleString()} tokens`,
+  );
 }
 
 function renderAnalytics(analytics) {

@@ -4,15 +4,13 @@ import logging
 import os
 import random
 import re
-from collections import deque
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 
 from . import database as db
 from . import market, mpp_helper, stripe_helper
@@ -30,6 +28,9 @@ from .config import (
     MODERATOR_MODE,
 )
 from .llm_client import LLMClient
+from .parsing import parse_action
+from .schemas import AgentCreate, FreezeRequest, NoteRequest, UserCommand, WarnRequest
+from .ws import manager
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("agora_server")
@@ -101,39 +102,6 @@ db.init_db()
 llm = LLMClient()
 
 
-class ConnectionManager:
-    def __init__(self):
-        self.active_connections: list[WebSocket] = []
-        self.history = deque(maxlen=150)
-
-    async def connect(self, websocket: WebSocket):
-        await websocket.accept()
-        self.active_connections.append(websocket)
-
-    def disconnect(self, websocket: WebSocket):
-        self.active_connections.remove(websocket)
-
-    async def broadcast(self, message: dict[str, Any]):
-        # Keep a rolling event log for reload persistence (exclude command logs).
-        if message.get("type") != "command_log":
-            self.history.append(message)
-
-        payload = json.dumps(message)
-        dead = []
-        for connection in self.active_connections:
-            try:
-                await connection.send_text(payload)
-            except Exception:
-                dead.append(connection)
-        # Prune sockets that failed so the list doesn't grow unbounded.
-        for connection in dead:
-            if connection in self.active_connections:
-                self.active_connections.remove(connection)
-
-
-manager = ConnectionManager()
-
-
 def get_action_broadcast_payload(
     agent_id: str,
     action: str,
@@ -190,19 +158,6 @@ turbo_mode = False
 market_active = True
 
 
-class AgentCreate(BaseModel):
-    display_name: str
-    persona: str
-    role: str
-    starting_balance: float
-    color: str | None = None
-
-
-class UserCommand(BaseModel):
-    agent_id: str
-    command: str
-
-
 def generate_token_preimage() -> str:
     chars = "abcdefghijklmnopqrstuvwxyz0123456789"
     return "license_" + "".join(random.choices(chars, k=8))
@@ -232,8 +187,8 @@ async def run_stripe_payment_async(trade_id: int, buyer_id: str, seller_id: str,
                 "amount": price,
             }
         )
-    except Exception as e:
-        logger.error(f"Stripe background payment failed for trade #{trade_id}: {e}")
+    except Exception:
+        logger.exception(f"Stripe background payment failed for trade #{trade_id}")
         # Transition trade to failed and refund the buyer atomically
         try:
             with db.cursor(commit=True) as cur:
@@ -251,8 +206,8 @@ async def run_stripe_payment_async(trade_id: int, buyer_id: str, seller_id: str,
                         if len(memory) > 10:
                             memory = memory[-10:]
                         cur.execute("UPDATE agents SET memory = ? WHERE id = ?", (json.dumps(memory), trade_row["buyer_id"]))
-        except Exception as db_err:
-            logger.error(f"Failed to cancel trade #{trade_id} in database: {db_err}")
+        except Exception:
+            logger.exception(f"Failed to cancel trade #{trade_id} in database")
 
         await manager.broadcast(
             {
@@ -280,7 +235,7 @@ async def run_stripe_refund_async(trade_id: int, amount: float):
                 }
             )
         except Exception as e:
-            logger.error(f"Stripe background refund failed for trade #{trade_id}: {e}")
+            logger.exception(f"Stripe background refund failed for trade #{trade_id}")
             await manager.broadcast(
                 {
                     "type": "command_log",
@@ -289,78 +244,6 @@ async def run_stripe_refund_async(trade_id: int, amount: float):
             )
 
 
-_ACTION_RE = re.compile(
-    r"(LIST|BUY|DELIVER|VERIFY|FREEZE)\s*\(\s*([^)]*)\)|(\bWAIT\b)",
-    re.IGNORECASE,
-)
-
-# Literal arg names the model often echoes from the prompt menu (e.g. "LIST(price)")
-# before stating its real decision. These are not valid arguments.
-_ACTION_PLACEHOLDERS = {"price", "listing_id", "trade_id", "agent_id", "id", "args", "..."}
-
-
-def parse_action(action_str: str) -> dict[str, Any] | None:
-    if not action_str:
-        return None
-    text = action_str.strip().replace("`", "")  # drop code fences/backticks
-
-    try:
-        json_match = re.search(r"\{.*\}", text, re.DOTALL)
-        if json_match:
-            data = json.loads(json_match.group(0))
-            if isinstance(data, dict) and "action" in data:
-                verb = str(data["action"]).upper()
-                if verb == "WAIT":
-                    return {"action": "WAIT"}
-                elif verb == "LIST" and "price" in data:
-                    return {"action": "LIST", "price": float(data["price"])}
-                elif verb == "BUY" and "listing_id" in data:
-                    return {"action": "BUY", "listing_id": int(data["listing_id"])}
-                elif verb == "DELIVER" and "trade_id" in data:
-                    return {"action": "DELIVER", "trade_id": int(data["trade_id"])}
-                elif verb == "VERIFY" and "trade_id" in data:
-                    return {"action": "VERIFY", "trade_id": int(data["trade_id"])}
-                elif verb == "FREEZE" and "agent_id" in data:
-                    return {"action": "FREEZE", "agent_id": str(data["agent_id"])}
-    except Exception as e:
-        logger.debug(f"JSON parsing attempt failed: {e}")
-
-    # 2. Regex fallback (e.g. BUY(123)). Models frequently echo the prompt's literal
-    # menu — "LIST(price) or WAIT" — before stating their real decision at the END of
-    # the response. So scan ALL matches: skip placeholder/non-numeric args, and keep the
-    # LAST concrete (non-WAIT) action found. Fall back to WAIT only if that's all there is.
-    chosen: dict[str, Any] | None = None
-    saw_wait = False
-    for m in _ACTION_RE.finditer(text):
-        if m.group(3):  # bare WAIT
-            saw_wait = True
-            continue
-        verb = m.group(1).upper()
-        arg = m.group(2).strip()
-        if arg.lower() in _ACTION_PLACEHOLDERS:
-            continue  # echoed prompt example, not a real decision
-        try:
-            if verb == "LIST":
-                chosen = {"action": "LIST", "price": float(arg)}
-            elif verb == "BUY":
-                chosen = {"action": "BUY", "listing_id": int(arg)}
-            elif verb == "DELIVER":
-                chosen = {"action": "DELIVER", "trade_id": int(arg)}
-            elif verb == "VERIFY":
-                chosen = {"action": "VERIFY", "trade_id": int(arg)}
-            elif verb == "FREEZE":
-                chosen = {"action": "FREEZE", "agent_id": arg}
-        except (ValueError, IndexError):
-            # Non-numeric/garbage arg for this match — keep scanning for a valid one.
-            logger.debug(f"Skipping unparseable action match '{m.group(0)}'")
-            continue
-
-    if chosen is not None:
-        return chosen
-    if saw_wait:
-        return {"action": "WAIT"}
-    logger.warning(f"No valid action found in response: '{action_str}'")
-    return None
 
 
 # Tick cadence.
@@ -518,33 +401,33 @@ def execute_mock_policy(agent: dict[str, Any]) -> str:
         return "WAIT"
 
 
-async def handle_llm_agent(agent: dict[str, Any]):
+def _build_agent_context(agent: dict[str, Any]) -> str:
+    """Compile the market state an agent can see into its decision prompt."""
     agent_id = agent["id"]
     role = agent["role"]
 
-    open_listings = db.get_listings()
     open_listings_formatted = []
-    for listing in open_listings:
-        if listing["seller_id"] != agent_id:
-            seller = db.get_agent(listing["seller_id"])
-            if seller:
-                seller_rep = seller["reputation"]
-                display_name = display_name_of(seller, listing["seller_id"])
-                warning_symbol = " ⚠" if seller_rep < 0.5 else ""
-                open_listings_formatted.append(
-                    f"Listing ID: {listing['id']}, Seller: {display_name} (reputation {seller_rep:.2f}{warning_symbol}), Price: ${listing['price']:.2f}"
-                )
+    for listing in db.get_listings():
+        if listing["seller_id"] == agent_id:
+            continue
+        seller = db.get_agent(listing["seller_id"])
+        if not seller:
+            continue
+        seller_rep = seller["reputation"]
+        display_name = display_name_of(seller, listing["seller_id"])
+        warning_symbol = " ⚠" if seller_rep < 0.5 else ""
+        open_listings_formatted.append(
+            f"Listing ID: {listing['id']}, Seller: {display_name} (reputation {seller_rep:.2f}{warning_symbol}), Price: ${listing['price']:.2f}"
+        )
     listings_text = "\n".join(open_listings_formatted)
 
     with db.cursor() as cur:
         cur.execute(
             "SELECT id, seller_id, price FROM trades WHERE buyer_id = ? AND status = 'delivered'", (agent_id,))
         delivered_buys = cur.fetchall()
-
         cur.execute(
             "SELECT id, buyer_id, price FROM trades WHERE seller_id = ? AND status = 'bought'", (agent_id,))
         bought_sales = cur.fetchall()
-
         cur.execute("""
             SELECT trades.id, buyer_id, seller_id, trades.status, reputation, agents.status as seller_status
             FROM trades
@@ -553,213 +436,242 @@ async def handle_llm_agent(agent: dict[str, Any]):
         """)
         recent_trades = cur.fetchall()
 
-    user_prompt = f"Your current wallet balance: ${agent['wallet_balance']:.2f}\n"
-    user_prompt += f"Your current reputation: {agent['reputation']:.2f}\n"
-    user_prompt += f"Memory of past actions: {agent['memory']}\n\n"
-
+    prompt = (
+        f"Your current wallet balance: ${agent['wallet_balance']:.2f}\n"
+        f"Your current reputation: {agent['reputation']:.2f}\n"
+        f"Memory of past actions: {agent['memory']}\n\n"
+    )
     if role == "buyer":
-        if delivered_buys:
-            user_prompt += "Trade needing verification:\n"
-            for t in delivered_buys:
-                user_prompt += f"Trade ID: {t[0]}, Seller: {t[1]}, Price: ${t[2]:.2f}\n"
-            user_prompt += "Action requirement: You must verify this trade immediately using VERIFY(trade_id).\n"
-        else:
-            user_prompt += f"Open Listings:\n{listings_text or 'None'}\n"
-            user_prompt += "Prefer sellers with higher reputation. Be wary of low-reputation sellers (likely scammers) — you may avoid buying from them.\n"
-            user_prompt += "Available actions: BUY(listing_id) (if balance allows), or WAIT.\n"
+        return prompt + _buyer_prompt(delivered_buys, listings_text)
+    if role in ("seller", "scammer"):
+        return prompt + _seller_prompt(bought_sales)
+    if role == "moderator":
+        return prompt + _moderator_prompt(recent_trades)
+    return prompt
 
-    elif role in ("seller", "scammer"):
-        if bought_sales:
-            user_prompt += "Trade needing delivery:\n"
-            for t in bought_sales:
-                user_prompt += f"Trade ID: {t[0]}, Buyer: {t[1]}, Price: ${t[2]:.2f}\n"
-            user_prompt += "Action requirement: You must deliver the token immediately using DELIVER(trade_id).\n"
-        else:
-            user_prompt += "Your active listings: []\n"
-            user_prompt += "Available actions: LIST(price) (between 10 and 50), or WAIT.\n"
 
-    elif role == "moderator":
-        user_prompt += "Recent market transactions:\n"
-        suspicious_agents = []
-        for t in recent_trades:
-            status_text = "FAILED (Scam detected)" if t[3] == "failed" else t[3]
-            user_prompt += f"Trade ID: {t[0]}, Seller: {t[2]}, Status: {status_text}, Reputation: {t[4]:.2f}\n"
-            if t[4] < 0.5 and t[5] != "frozen":
-                suspicious_agents.append(t[2])
+def _buyer_prompt(delivered_buys, listings_text) -> str:
+    if delivered_buys:
+        lines = "".join(f"Trade ID: {t[0]}, Seller: {t[1]}, Price: ${t[2]:.2f}\n" for t in delivered_buys)
+        return (
+            "Trade needing verification:\n" + lines
+            + "Action requirement: You must verify this trade immediately using VERIFY(trade_id).\n"
+        )
+    return (
+        f"Open Listings:\n{listings_text or 'None'}\n"
+        "Prefer sellers with higher reputation. Be wary of low-reputation sellers (likely scammers) — you may avoid buying from them.\n"
+        "Available actions: BUY(listing_id) (if balance allows), or WAIT.\n"
+    )
 
-        if suspicious_agents:
-            user_prompt += "Suspicious agents:\n"
-            for sa in set(suspicious_agents):
-                user_prompt += f"Agent ID: {sa}\n"
-            user_prompt += "Available actions: FREEZE(agent_id) to freeze scammers, or WAIT.\n"
-        else:
-            user_prompt += "No suspicious activity detected.\n"
-            user_prompt += "Available actions: WAIT.\n"
 
-    market_mode = MARKET_MODE
-    if market_mode == "mock":
+def _seller_prompt(bought_sales) -> str:
+    if bought_sales:
+        lines = "".join(f"Trade ID: {t[0]}, Buyer: {t[1]}, Price: ${t[2]:.2f}\n" for t in bought_sales)
+        return (
+            "Trade needing delivery:\n" + lines
+            + "Action requirement: You must deliver the token immediately using DELIVER(trade_id).\n"
+        )
+    return (
+        "Your active listings: []\n"
+        "Available actions: LIST(price) (between 10 and 50), or WAIT.\n"
+    )
+
+
+def _moderator_prompt(recent_trades) -> str:
+    out = "Recent market transactions:\n"
+    suspicious = []
+    for t in recent_trades:
+        status_text = "FAILED (Scam detected)" if t[3] == "failed" else t[3]
+        out += f"Trade ID: {t[0]}, Seller: {t[2]}, Status: {status_text}, Reputation: {t[4]:.2f}\n"
+        if t[4] < 0.5 and t[5] != "frozen":
+            suspicious.append(t[2])
+    if suspicious:
+        out += "Suspicious agents:\n"
+        for sa in set(suspicious):
+            out += f"Agent ID: {sa}\n"
+        return out + "Available actions: FREEZE(agent_id) to freeze scammers, or WAIT.\n"
+    return out + "No suspicious activity detected.\nAvailable actions: WAIT.\n"
+
+
+async def _act_buy(agent: dict[str, Any], action: dict[str, Any]) -> None:
+    agent_id = agent["id"]
+    listing_id = action["listing_id"]
+    listing = db.get_listing(listing_id)
+    if not listing or listing["status"] != "open":
+        logger.warning(f"BUY rejected: Listing #{listing_id} is not open or doesn't exist.")
+        return
+    if agent["wallet_balance"] < listing["price"]:
+        logger.warning(
+            f"BUY rejected: Agent {agent_id} budget guard blocked purchase. Price ${listing['price']:.2f} > Balance ${agent['wallet_balance']:.2f}"
+        )
+        return
+    try:
+        trade_id = await asyncio.to_thread(market.execute_buy, agent_id, listing_id)
+        buyer_name = display_name_of(db.get_agent(agent_id), agent_id)
+        seller_name = display_name_of(db.get_agent(listing["seller_id"]), listing["seller_id"])
+        await broadcast_action(
+            agent_id=agent_id,
+            action=f"BUY({listing_id})",
+            category="trade",
+            detail=f"{buyer_name} bought from {seller_name} · ${listing['price']:.2f}",
+            trade_id=trade_id,
+            buyer=agent_id,
+            seller=listing["seller_id"],
+        )
+        _spawn(run_stripe_payment_async(trade_id, agent_id, listing["seller_id"], listing["price"]))
+    except Exception:
+        logger.exception("Buy action execute error")
+
+
+async def _act_list(agent: dict[str, Any], action: dict[str, Any]) -> None:
+    agent_id = agent["id"]
+    price = action["price"]
+    if price <= 0:
+        logger.warning(f"LIST rejected: Invalid price ${price}")
+        return
+    token = generate_token_preimage()
+    try:
+        await asyncio.to_thread(market.execute_list, agent_id, price, token)
+    except PermissionError as e:
+        # Agent was frozen between tick selection and action execution — expected race, skip.
+        logger.debug(f"LIST skipped for {agent_id}: {e}")
+        return
+    await broadcast_action(
+        agent_id=agent_id, action=f"LIST({price})", category="list", detail=f"Listed license token for ${price:.2f}"
+    )
+
+
+async def _act_deliver(agent: dict[str, Any], action: dict[str, Any]) -> None:
+    agent_id = agent["id"]
+    role = agent["role"]
+    trade_id = action["trade_id"]
+    trade = db.get_trade(trade_id)
+    if not trade or trade["seller_id"] != agent_id or trade["status"] != "bought":
+        logger.warning(f"DELIVER rejected for trade #{trade_id}")
+        return
+    listing = db.get_listing(trade["listing_id"])
+    if not listing:
+        logger.warning(f"Listing not found for trade #{trade_id}")
+        return
+    if role == "scammer":
+        token = "CORRUPTED_" + generate_token_preimage()
+    else:
+        token = agent["preimages"].get(listing["committed_hash"], generate_token_preimage())
+    await asyncio.to_thread(market.execute_deliver, agent_id, trade_id, token)
+
+    buyer_name = display_name_of(db.get_agent(trade["buyer_id"]), trade["buyer_id"])
+    seller_name = display_name_of(db.get_agent(agent_id), agent_id)
+    detail_msg = f"{seller_name} delivered to {buyer_name}"
+    if role == "scammer":
+        detail_msg += " (Scammer payload)"
+    await broadcast_action(
+        agent_id=agent_id,
+        action=f"DELIVER({trade_id})",
+        category="deliver",
+        detail=detail_msg,
+        trade_id=trade_id,
+        buyer=trade["buyer_id"],
+        seller=agent_id,
+    )
+
+
+async def _act_verify(agent: dict[str, Any], action: dict[str, Any]) -> None:
+    agent_id = agent["id"]
+    trade_id = action["trade_id"]
+    trade = db.get_trade(trade_id)
+    if not trade or trade["buyer_id"] != agent_id or trade["status"] != "delivered":
+        logger.warning(f"VERIFY rejected for trade #{trade_id}")
+        return
+
+    is_success = await asyncio.to_thread(market.execute_verify, agent_id, trade_id)
+    buyer_name = display_name_of(db.get_agent(agent_id), agent_id)
+    seller_name = display_name_of(db.get_agent(trade["seller_id"]), trade["seller_id"])
+    if is_success:
+        detail_msg = f"{buyer_name} verified {seller_name}'s token — Settled"
+    else:
+        detail_msg = f"{buyer_name} verified {seller_name}'s token — SCAM — refunded"
+
+    await broadcast_action(
+        agent_id=agent_id,
+        action=f"VERIFY({trade_id})",
+        category="settle" if is_success else "scam",
+        detail=detail_msg,
+        trade_id=trade_id,
+        buyer=agent_id,
+        seller=trade["seller_id"],
+    )
+
+    if not is_success:
+        _spawn(run_stripe_refund_async(trade_id, trade["price"]))
+    else:
+        _spawn(mpp_helper.charge_for_settlement(trade_id, trade["price"]))
+
+
+async def _act_freeze(agent: dict[str, Any], action: dict[str, Any]) -> None:
+    agent_id = agent["id"]
+    target_id = action["agent_id"]
+    target = db.get_agent(target_id)
+    if not target or target["status"] == "frozen":
+        return
+    if target["reputation"] < 0.5:
+        await asyncio.to_thread(market.execute_freeze, agent_id, target_id)
+        await broadcast_action(
+            agent_id=agent_id,
+            action=f"FREEZE({target_id})",
+            category="freeze",
+            detail=f"Scammer frozen out of market. Reputation was {target['reputation']:.2f}",
+        )
+    else:
+        logger.warning(
+            f"FREEZE rejected: Agent {target_id} reputation {target['reputation']:.2f} is above threshold."
+        )
+
+
+_ACTION_HANDLERS = {
+    "BUY": _act_buy,
+    "LIST": _act_list,
+    "DELIVER": _act_deliver,
+    "VERIFY": _act_verify,
+    "FREEZE": _act_freeze,
+}
+
+
+async def handle_llm_agent(agent: dict[str, Any]) -> None:
+    """One decision cycle for an agent: build context, ask the model, dispatch the action."""
+    agent_id = agent["id"]
+    user_prompt = _build_agent_context(agent)
+
+    if MARKET_MODE == "mock":
         response = execute_mock_policy(agent)
     else:
         response = await llm.prompt_agent_decision(agent["persona"], user_prompt)
 
     action = parse_action(response)
-
     if not action:
-        logger.warning(
-            f"Agent {agent_id} generated invalid decision: {response}")
+        logger.warning(f"Agent {agent_id} generated invalid decision: {response}")
         return
 
-    action_type = action["action"]
-
-    if action_type == "WAIT":
-        return
-
-    elif action_type == "BUY":
-        listing_id = action["listing_id"]
-        listing = db.get_listing(listing_id)
-        if not listing or listing["status"] != "open":
-            logger.warning(
-                f"BUY rejected: Listing #{listing_id} is not open or doesn't exist.")
-            return
-        if agent["wallet_balance"] < listing["price"]:
-            logger.warning(
-                f"BUY rejected: Agent {agent_id} budget guard blocked purchase. Price ${listing['price']:.2f} > Balance ${agent['wallet_balance']:.2f}"
-            )
-            return
-        try:
-            trade_id = await asyncio.to_thread(market.execute_buy, agent_id, listing_id)
-            buyer_agent = db.get_agent(agent_id)
-            seller_agent = db.get_agent(listing["seller_id"])
-            buyer_name = display_name_of(buyer_agent, agent_id)
-            seller_name = display_name_of(seller_agent, listing["seller_id"])
-
-            await broadcast_action(
-                agent_id=agent_id,
-                action=f"BUY({listing_id})",
-                category="trade",
-                detail=f"{buyer_name} bought from {seller_name} · ${listing['price']:.2f}",
-                trade_id=trade_id,
-                buyer=agent_id,
-                seller=listing["seller_id"],
-            )
-            _spawn(run_stripe_payment_async(trade_id, agent_id,
-                   listing["seller_id"], listing["price"]))
-        except Exception:
-            logger.exception("Buy action execute error")
-
-    elif action_type == "LIST":
-        price = action["price"]
-        if price <= 0:
-            logger.warning(f"LIST rejected: Invalid price ${price}")
-            return
-        token = generate_token_preimage()
-        try:
-            await asyncio.to_thread(market.execute_list, agent_id, price, token)
-        except PermissionError as e:
-            # Agent was frozen between tick selection and action execution — expected race, skip.
-            logger.debug(f"LIST skipped for {agent_id}: {e}")
-            return
-        await broadcast_action(
-            agent_id=agent_id, action=f"LIST({price})", category="list", detail=f"Listed license token for ${price:.2f}"
-        )
-
-    elif action_type == "DELIVER":
-        trade_id = action["trade_id"]
-        trade = db.get_trade(trade_id)
-        if not trade or trade["seller_id"] != agent_id or trade["status"] != "bought":
-            logger.warning(f"DELIVER rejected for trade #{trade_id}")
-            return
-        listing = db.get_listing(trade["listing_id"])
-        if not listing:
-            logger.warning(f"Listing not found for trade #{trade_id}")
-            return
-        if role == "scammer":
-            token = "CORRUPTED_" + generate_token_preimage()
-        else:
-            token = agent["preimages"].get(
-                listing["committed_hash"], generate_token_preimage())
-        await asyncio.to_thread(market.execute_deliver, agent_id, trade_id, token)
-
-        buyer_agent = db.get_agent(trade["buyer_id"])
-        seller_agent = db.get_agent(agent_id)
-        buyer_name = display_name_of(buyer_agent, trade["buyer_id"])
-        seller_name = display_name_of(seller_agent, agent_id)
-
-        detail_msg = f"{seller_name} delivered to {buyer_name}"
-        if role == "scammer":
-            detail_msg += " (Scammer payload)"
-
-        await broadcast_action(
-            agent_id=agent_id,
-            action=f"DELIVER({trade_id})",
-            category="deliver",
-            detail=detail_msg,
-            trade_id=trade_id,
-            buyer=trade["buyer_id"],
-            seller=agent_id,
-        )
-
-    elif action_type == "VERIFY":
-        trade_id = action["trade_id"]
-        trade = db.get_trade(trade_id)
-        if not trade or trade["buyer_id"] != agent_id or trade["status"] != "delivered":
-            logger.warning(f"VERIFY rejected for trade #{trade_id}")
-            return
-
-        is_success = await asyncio.to_thread(market.execute_verify, agent_id, trade_id)
-
-        buyer_agent = db.get_agent(agent_id)
-        seller_agent = db.get_agent(trade["seller_id"])
-        buyer_name = display_name_of(buyer_agent, agent_id)
-        seller_name = display_name_of(seller_agent, trade["seller_id"])
-
-        if is_success:
-            detail_msg = f"{buyer_name} verified {seller_name}'s token — Settled"
-        else:
-            detail_msg = f"{buyer_name} verified {seller_name}'s token — SCAM — refunded"
-
-        category = "settle" if is_success else "scam"
-        await broadcast_action(
-            agent_id=agent_id,
-            action=f"VERIFY({trade_id})",
-            category=category,
-            detail=detail_msg,
-            trade_id=trade_id,
-            buyer=agent_id,
-            seller=trade["seller_id"],
-        )
-
-        if not is_success:
-            _spawn(run_stripe_refund_async(trade_id, trade["price"]))
-        else:
-            _spawn(mpp_helper.charge_for_settlement(trade_id, trade["price"]))
-
-    elif action_type == "FREEZE":
-        target_id = action["agent_id"]
-        target = db.get_agent(target_id)
-        if not target or target["status"] == "frozen":
-            return
-        if target["reputation"] < 0.5:
-            await asyncio.to_thread(market.execute_freeze, agent_id, target_id)
-            await broadcast_action(
-                agent_id=agent_id,
-                action=f"FREEZE({target_id})",
-                category="freeze",
-                detail=f"Scammer frozen out of market. Reputation was {target['reputation']:.2f}",
-            )
-        else:
-            logger.warning(
-                f"FREEZE rejected: Agent {target_id} reputation {target['reputation']:.2f} is above threshold."
-            )
+    handler = _ACTION_HANDLERS.get(action["action"])
+    if handler:
+        await handler(agent, action)
 
 
 @app.get("/state")
 def get_state():
+    stats = db.get_market_stats()
+    llm_cost = llm.cost_usd()
     return {
         "agents": db.get_agents(),
         "listings": db.get_listings(status="open"),
         "trades": db.get_trades(),
-        "stats": db.get_market_stats(),
+        "stats": stats,
+        "ops": {
+            "fee_revenue": stats["market_revenue"],
+            "llm_cost": llm_cost,
+            "net_pnl": stats["market_revenue"] - llm_cost,
+            "llm_calls": llm.total_calls,
+            "llm_tokens": llm.total_prompt_tokens + llm.total_completion_tokens,
+        },
         "max_agents": market_max_agents(),
         "market_mode": MARKET_MODE,
         "market_active": market_active,
@@ -774,6 +686,7 @@ def get_state():
 def seed_market():
     manager.history.clear()
     db.reset_market()
+    llm.reset_usage()
 
     db.create_agent(
         "Agent_Moderator",
@@ -1257,23 +1170,6 @@ async def steer_agent(cmd: UserCommand):
         return {"status": "error", "message": err_msg}
 
 
-class FreezeRequest(BaseModel):
-    agent_id: str
-    reason: str
-    actor: str | None = "Operator"
-    force: bool | None = False
-
-
-class NoteRequest(BaseModel):
-    detail: str
-    agent_id: str | None = None
-
-
-class WarnRequest(BaseModel):
-    agent_id: str
-    reason: str
-
-
 def _warning_count(agent_id: str) -> int:
     agent = db.get_agent(agent_id)
     if not agent:
@@ -1282,7 +1178,7 @@ def _warning_count(agent_id: str) -> int:
 
 
 @app.get("/moderator/state")
-async def get_moderator_state(x_operator_token: OperatorToken = Header(None)):
+async def get_moderator_state(x_operator_token: Annotated[OperatorToken, Header()] = None):
     token = AGORA_OPERATOR_TOKEN
     if not x_operator_token or x_operator_token != token:
         raise HTTPException(status_code=401, detail=UNAUTHORIZED_TOKEN)
@@ -1342,7 +1238,7 @@ async def get_moderator_state(x_operator_token: OperatorToken = Header(None)):
 
 
 @app.post("/moderator/freeze")
-async def post_moderator_freeze(req: FreezeRequest, x_operator_token: OperatorToken = Header(None)):
+async def post_moderator_freeze(req: FreezeRequest, x_operator_token: Annotated[OperatorToken, Header()] = None):
     token = AGORA_OPERATOR_TOKEN
     if not x_operator_token or x_operator_token != token:
         raise HTTPException(status_code=401, detail=UNAUTHORIZED_TOKEN)
@@ -1375,7 +1271,7 @@ async def post_moderator_freeze(req: FreezeRequest, x_operator_token: OperatorTo
 
 
 @app.post("/moderator/note")
-async def post_moderator_note(req: NoteRequest, x_operator_token: OperatorToken = Header(None)):
+async def post_moderator_note(req: NoteRequest, x_operator_token: Annotated[OperatorToken, Header()] = None):
     token = AGORA_OPERATOR_TOKEN
     if not x_operator_token or x_operator_token != token:
         raise HTTPException(status_code=401, detail=UNAUTHORIZED_TOKEN)
@@ -1393,7 +1289,7 @@ async def post_moderator_note(req: NoteRequest, x_operator_token: OperatorToken 
 
 
 @app.post("/moderator/warn")
-async def post_moderator_warn(req: WarnRequest, x_operator_token: OperatorToken = Header(None)):
+async def post_moderator_warn(req: WarnRequest, x_operator_token: Annotated[OperatorToken, Header()] = None):
     token = AGORA_OPERATOR_TOKEN
     if not x_operator_token or x_operator_token != token:
         raise HTTPException(status_code=401, detail=UNAUTHORIZED_TOKEN)
@@ -1417,7 +1313,7 @@ async def post_moderator_warn(req: WarnRequest, x_operator_token: OperatorToken 
 
 
 @app.get("/moderator/report")
-async def get_moderator_report(x_operator_token: OperatorToken = Header(None)):
+async def get_moderator_report(x_operator_token: Annotated[OperatorToken, Header()] = None):
     token = AGORA_OPERATOR_TOKEN
     if not x_operator_token or x_operator_token != token:
         raise HTTPException(status_code=401, detail=UNAUTHORIZED_TOKEN)
@@ -1443,7 +1339,7 @@ async def get_moderator_report(x_operator_token: OperatorToken = Header(None)):
 
 
 @app.post("/moderator/auto-sweep")
-async def post_moderator_auto_sweep(x_operator_token: OperatorToken = Header(None)):
+async def post_moderator_auto_sweep(x_operator_token: Annotated[OperatorToken, Header()] = None):
     if not x_operator_token or x_operator_token != AGORA_OPERATOR_TOKEN:
         raise HTTPException(status_code=401, detail=UNAUTHORIZED_TOKEN)
     fails_map = db.get_failed_seller_counts()
